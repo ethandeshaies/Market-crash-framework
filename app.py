@@ -7,7 +7,7 @@ from plotly.subplots import make_subplots
 
 st.set_page_config(page_title="Macro Cycle & Bottom Timing Engine", layout="wide")
 
-# --- HELPER: SAFE SERIES EXTRACTION (handles yfinance MultiIndex changes) ---
+# --- HELPER: SAFE SERIES EXTRACTION ---
 def extract_series(df_or_s, col_name=None):
     if isinstance(df_or_s, pd.Series):
         return df_or_s.dropna()
@@ -15,6 +15,17 @@ def extract_series(df_or_s, col_name=None):
         s = df_or_s[col_name]
         return s.iloc[:, 0].dropna() if isinstance(s, pd.DataFrame) else s.dropna()
     return df_or_s.iloc[:, 0].dropna()
+
+# --- HELPER: DEBOUNCE SIGNALS (prevents overlapping dot clusters) ---
+def debounce(series, cooldown=7):
+    arr = series.fillna(False).values
+    out = np.zeros(len(arr), dtype=bool)
+    last_idx = -cooldown - 1
+    for i, val in enumerate(arr):
+        if val and (i - last_idx) >= cooldown:
+            out[i] = True
+            last_idx = i
+    return pd.Series(out, index=series.index)
 
 # --- 1. LIVE DATA LOADER (15-min cache) ---
 @st.cache_data(ttl=900)
@@ -36,7 +47,6 @@ def load_live_data():
         if k in close_df.columns:
             df[v] = extract_series(close_df, k)
 
-    # SPX High/Low for 14-Day ATR
     if "High" in raw and "^GSPC" in raw["High"].columns:
         df["SPX_H"] = extract_series(raw["High"], "^GSPC")
         df["SPX_L"] = extract_series(raw["Low"], "^GSPC")
@@ -44,7 +54,6 @@ def load_live_data():
         df["SPX_H"] = df["SPX"]
         df["SPX_L"] = df["SPX"]
 
-    # Pull FRED CSVs directly (no API key needed)
     def fred_csv(series_id):
         url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}"
         s = pd.read_csv(url, index_col=0, parse_dates=True)
@@ -53,8 +62,8 @@ def load_live_data():
         return s
 
     try:
-        hy = fred_csv("BAMLH0A0HYM2")  # US High Yield OAS (%)
-        tips = fred_csv("DFII10")      # 10Y TIPS Real Yield (%)
+        hy = fred_csv("BAMLH0A0HYM2")
+        tips = fred_csv("DFII10")
         df = df.join(hy, how="left").join(tips, how="left")
     except Exception:
         df["BAMLH0A0HYM2"] = np.nan
@@ -62,13 +71,12 @@ def load_live_data():
 
     df = df.ffill().dropna(subset=["SPX", "VIX"])
 
-    # Moving Averages
+    # Technicals
     df["SMA5"]   = df["SPX"].rolling(5).mean()
     df["SMA20"]  = df["SPX"].rolling(20).mean()
     df["SMA50"]  = df["SPX"].rolling(50).mean()
     df["SMA200"] = df["SPX"].rolling(200).mean()
 
-    # 14-Day ATR
     prev_c = df["SPX"].shift(1)
     tr = pd.concat([
         df["SPX_H"] - df["SPX_L"],
@@ -77,14 +85,12 @@ def load_live_data():
     ], axis=1).max(axis=1)
     df["ATR14"] = tr.rolling(14).mean()
 
-    # 14-Day RSI
     delta = df["SPX"].diff()
     gain = delta.clip(lower=0).rolling(14).mean()
     loss = (-delta.clip(upper=0)).rolling(14).mean()
     rs = gain / loss.replace(0, np.nan)
     df["RSI14"] = 100 - (100 / (1 + rs))
 
-    # Volatility & Macro Moving Averages
     df["VIX_Ratio"]   = df["VIX"] / df["VIX3M"]
     df["VIX9D_Ratio"] = df["VIX9D"] / df["VIX"]
     df["VIX_SMA20"]   = df["VIX"].rolling(20).mean()
@@ -102,16 +108,62 @@ def load_live_data():
 
     return df
 
-# --- 2. HISTORICAL ANALOG LOADER (24-hr cache) ---
+# --- 2. HISTORICAL SPX + VIX SIGNAL ENGINE (24-hr cache) ---
 @st.cache_data(ttl=86400)
-def load_historical_spx():
-    hist = yf.download("^GSPC", start="1929-08-01", auto_adjust=False, progress=False)
-    s = extract_series(hist, "Close")
-    s.index = pd.to_datetime(s.index)
-    return s
+def load_historical_signals():
+    raw_spx = yf.download("^GSPC", start="1929-01-01", auto_adjust=False, progress=False)
+    raw_vix = yf.download("^VIX", start="1990-01-01", auto_adjust=False, progress=False)
+
+    h = pd.DataFrame()
+    h["SPX"] = extract_series(raw_spx, "Close")
+    h.index = pd.to_datetime(h.index)
+    vix_s = extract_series(raw_vix, "Close")
+    vix_s.index = pd.to_datetime(vix_s.index)
+    h["VIX"] = vix_s.reindex(h.index)
+
+    h["SMA5"]   = h["SPX"].rolling(5).mean()
+    h["SMA50"]  = h["SPX"].rolling(50).mean()
+    h["SMA200"] = h["SPX"].rolling(200).mean()
+
+    delta = h["SPX"].diff()
+    gain = delta.clip(lower=0).rolling(14).mean()
+    loss = (-delta.clip(upper=0)).rolling(14).mean()
+    h["RSI14"] = 100 - (100 / (1 + (gain / loss.replace(0, np.nan))))
+
+    h["VIX_SMA20"] = h["VIX"].rolling(20).mean()
+    h["VIX_STD20"] = h["VIX"].rolling(20).std()
+    h["VIX_BB_UP"] = h["VIX_SMA20"] + 2 * h["VIX_STD20"]
+    h["VIX_BB_DN"] = h["VIX_SMA20"] - 2 * h["VIX_STD20"]
+
+    # Historical Signal Rules
+    ma_declining = (h["SMA200"] < h["SMA200"].shift(20)) | (h["SMA50"] < h["SMA50"].shift(10))
+    near_50  = ((h["SPX"] - h["SMA50"]).abs() / h["SMA50"]) < 0.015
+    near_200 = ((h["SPX"] - h["SMA200"]).abs() / h["SMA200"]) < 0.015
+    tagged_5d = (near_50 | near_200).rolling(5).max() > 0
+    broke_5d = (h["SPX"] < h["SMA5"]) & (h["SPX"].shift(1) >= h["SMA5"].shift(1))
+    reclaim_5d = (h["SPX"] > h["SMA5"]) & (h["SPX"].shift(1) <= h["SMA5"].shift(1))
+
+    # Top Combo 1: Institutional Ceiling
+    h["Top_Combo_1"] = debounce(ma_declining & tagged_5d & h["RSI14"].between(55, 68) & broke_5d, 8)
+
+    # Top Combo 2: Crash-Bounce Short
+    vix_comp = (h["VIX"] <= h["VIX_BB_DN"]) | (h["VIX"] < h["VIX_SMA20"] * 0.85)
+    h["Top_Combo_2"] = debounce(ma_declining & tagged_5d & vix_comp, 8)
+
+    # Bottom Combo A (Proxy): VIX spiked > Upper BB in last 5d, cools back inside + 5-DMA reclaim
+    vix_spiked_5d = (h["VIX"] > h["VIX_BB_UP"]).rolling(5).max() > 0
+    vix_cool = vix_spiked_5d & (h["VIX"] <= h["VIX_BB_UP"])
+    h["Bot_Combo_A"] = debounce(vix_cool & reclaim_5d & (h["SPX"] < h["SMA50"]), 8)
+
+    # Bottom Combo C: Generational VIX Divergence (60d Lower Low + VIX Lower High while VIX > 25)
+    spx_60_low = h["SPX"] <= h["SPX"].rolling(60).min().shift(1)
+    vix_low_hi = (h["VIX"] < h["VIX"].rolling(60).max() * 0.92) & (h["VIX"] > 25)
+    h["Bot_Combo_C"] = debounce(spx_60_low & vix_low_hi, 12)
+
+    return h
 
 df = load_live_data()
-hist_spx = load_historical_spx()
+hist_df = load_historical_signals()
 
 # --- 3. SIDEBAR: CONTROLS, OVERRIDES & WHAT-IF SIMULATOR ---
 st.sidebar.title("Live Controls & Overrides")
@@ -132,7 +184,6 @@ sim_on = st.sidebar.checkbox("Enable What-If Simulator", value=False)
 sim_spx_pct = st.sidebar.slider("Simulated SPX Move (%)", -15.0, 15.0, 0.0, 0.5, disabled=not sim_on)
 sim_vix_val = st.sidebar.slider("Simulated Spot VIX", 10.0, 80.0, float(round(df["VIX"].iloc[-1], 1)), 0.5, disabled=not sim_on)
 
-# Apply What-If overrides to a working copy of the latest row
 last = df.iloc[-1].copy()
 prev = df.iloc[-2].copy()
 if sim_on:
@@ -142,7 +193,6 @@ if sim_on:
     last["RSI14"] = np.clip(last["RSI14"] + sim_spx_pct * 2.2, 5, 95)
 
 # --- 4. SIGNAL & PROXIMITY CALCULATIONS ---
-# Automated Macro Regime Stress Detection
 credit_stress = last["BAMLH0A0HYM2"] > last["HY_SMA20"]
 rate_stress   = (last["DFII10"] > last["TIPS_SMA20"]) or (last["DXY"] > last["DXY_SMA20"])
 macro_headwind = credit_stress or rate_stress
@@ -153,7 +203,7 @@ active_regime = (
     "Orderly / Macro Tailwind"
 )
 
-# Bottom Combo A (Tactical Swing — ~83% Hit Rate)
+# Bottom Combo A
 b_a1 = spx_above_50 < 10.0
 vix_inv_10d = (df["VIX_Ratio"].tail(10).max() >= 1.0) or (last["VIX_Ratio"] >= 1.0)
 vix_recross = vix_inv_10d and (last["VIX_Ratio"] < 1.0)
@@ -163,14 +213,14 @@ b_a4 = not credit_freezing
 combo_a_score = int(round(sum([b_a1, b_a2, b_a3, b_a4]) / 4 * 100))
 combo_a = all([b_a1, b_a2, b_a3, b_a4])
 
-# Bottom Combo C (Generational Bottom — 100% 3/3)
+# Bottom Combo C
 b_c1 = last["SPX"] <= df["SPX"].tail(61).iloc[:-1].min()
 b_c2 = last["VIX"] < (df["VIX"].tail(60).max() * 0.92)
 b_c3 = nylo_improving
 combo_c_score = int(round(sum([b_c1, b_c2, b_c3]) / 3 * 100))
 combo_c = all([b_c1, b_c2, b_c3])
 
-# Top Combo 1 (Institutional Ceiling — ~86% Hit Rate) — Fixed 5-day MA tag lookback
+# Top Combo 1 & 3
 t1_c1 = (last["SMA200"] < df["SMA200"].iloc[-20]) or (last["SMA50"] < df["SMA50"].iloc[-10])
 recent_5 = df.tail(5)
 tagged_50  = ((recent_5["SPX"] - recent_5["SMA50"]).abs() / recent_5["SMA50"] < 0.015).any()
@@ -181,14 +231,10 @@ t1_c4 = (last["SPX"] < last["SMA5"]) and (prev["SPX"] >= prev["SMA5"])
 top_1_score = int(round(sum([t1_c1, t1_c2, t1_c3, t1_c4]) / 4 * 100))
 top_1 = all([t1_c1, t1_c2, t1_c3, t1_c4])
 
-# Top Combo 2 (Crash-Bounce Short — ~82% Hit Rate)
-t2_c1 = t1_c1
-t2_c2 = t1_c2
 t2_c3 = (last["VIX"] <= last["VIX_BB_DN"]) or (last["VIX"] < last["VIX_SMA20"] * 0.85)
-top_2_score = int(round(sum([t2_c1, t2_c2, t2_c3]) / 3 * 100))
-top_2 = all([t2_c1, t2_c2, t2_c3])
+top_2_score = int(round(sum([t1_c1, t1_c2, t2_c3]) / 3 * 100))
+top_2 = all([t1_c1, t1_c2, t2_c3])
 
-# Top Combo 3 (Macro-Filtered High-Conviction Short — ~95% Hit Rate)
 top_3_score = int(round((sum([t1_c1, t1_c2, t1_c3, t1_c4, macro_headwind]) / 5) * 100))
 top_3 = top_1 and macro_headwind
 
@@ -223,7 +269,6 @@ t1, t2, t3, t4 = st.tabs([
 
 # ================= TAB 1: EQUITY TOP & BOTTOM + LIVE ANALOGS =================
 with t1:
-    # Master Verdict Banner
     scores = {
         "Bottom Combo A (Tactical Swing)": combo_a_score,
         "Bottom Combo C (Generational)": combo_c_score,
@@ -235,24 +280,22 @@ with t1:
     closest_val = scores[closest_name]
 
     if combo_c:
-        st.success(f"🟢 **STANCE: GENERATIONAL BOTTOM TRIGGERED (Combo C)** — 100% Historical Hit Rate (3/3). Deploy core long tranches.")
+        st.success("🟢 **STANCE: GENERATIONAL BOTTOM TRIGGERED (Combo C)** — 100% Historical Hit Rate (3/3). Deploy core long tranches.")
     elif combo_a:
         st.success(f"🟢 **STANCE: TACTICAL SWING BUY TRIGGERED (Combo A)** — ~83% Hit Rate. 2x ATR Stop: **{last['SPX'] - 2*last['ATR14']:,.1f}** | Target (50-DMA): **{last['SMA50']:,.1f}**")
     elif top_3:
-        st.error(f"🔴 **STANCE: HIGH-CONVICTION BEAR RALLY TOP (Top Combo 3)** — ~95% Hit Rate. 2x ATR Stop: **{last['SPX'] + 2*last['ATR14']:,.1f}** | Macro Filter: {active_regime}")
+        st.error(f"🔴 **STANCE: HIGH-CONVICTION BEAR RALLY TOP (Top Combo 3)** — ~95% Hit Rate. 2x ATR Stop: **{last['SPX'] + 2*last['ATR14']:,.1f}**")
     elif top_1 or top_2:
         st.warning(f"🟠 **STANCE: BEAR RALLY TOP TRIGGERED ({'Combo 1' if top_1 else 'Combo 2'})** — 2x ATR Stop: **{last['SPX'] + 2*last['ATR14']:,.1f}**")
     else:
         st.info(f"⚪ **STANCE: NEUTRAL / CHOP (No Active Trigger)** — Closest Setup: **{closest_name} ({closest_val}% Ready)** | Active Macro Filter: **{active_regime}**")
 
-    # Helper to render clean checklist cards
     def chk(flag, text):
-        return f"{'✅' if flag else '⬜'} {text}"
+        return f"- {'✅' if flag else '⬜'} {text}"
 
     col_l, col_r = st.columns(2)
     with col_l:
         st.subheader("Bottom-Calling Combos")
-
         st.markdown(f"**Combo A: Tactical Swing (~83% Hit Rate)** — `{combo_a_score}% Ready`")
         st.progress(combo_a_score / 100)
         dist_5dma = last["SMA5"] - last["SPX"]
@@ -275,8 +318,7 @@ with t1:
 
     with col_r:
         st.subheader("Top-Calling Combos (Bear Rallies)")
-
-        st.markdown(f"**Top Combo 1 & 3: Institutional Ceiling (~86% / ~95% Macro-Filtered)** — `{top_1_score}%` / `{top_3_score}%`")
+        st.markdown(f"**Top Combo 1 & 3: Institutional Ceiling (~86% / ~95% Macro)** — `{top_1_score}%` / `{top_3_score}%`")
         st.progress(top_3_score / 100)
         st.markdown("\n".join([
             chk(t1_c1, f"Declining 50/200-DMA Trend: **{'Declining' if t1_c1 else 'Rising'}**"),
@@ -290,11 +332,10 @@ with t1:
         st.markdown(f"**Top Combo 2: Crash-Bounce Short (~82% Hit Rate)** — `{top_2_score}% Ready`")
         st.progress(top_2_score / 100)
         st.markdown("\n".join([
-            chk(t2_c1 and t2_c2, "Declining MA + Tagged within 5 trading days"),
+            chk(t1_c1 and t1_c2, "Declining MA + Tagged within 5 trading days"),
             chk(t2_c3, f"VIX Compressed (<Lower BB {last['VIX_BB_DN']:.1f} or >15% below 20D): **{last['VIX']:.1f}**"),
         ]))
 
-    # Volatility-Adjusted Risk Levels (2x ATR)
     st.markdown("---")
     r1, r2, r3, r4 = st.columns(4)
     r1.metric("14-Day ATR (Volatility)", f"{last['ATR14']:.1f} pts", f"{last['ATR14']/last['SPX']*100:.2f}% daily")
@@ -302,13 +343,12 @@ with t1:
     r3.metric("Short Stop (SPX + 2x ATR)", f"{last['SPX'] + 2*last['ATR14']:,.1f}")
     r4.metric("Distance to 200-DMA", f"{(last['SPX']/last['SMA200']-1)*100:+.2f}%", f"200D: {last['SMA200']:,.1f}")
 
-    # --- LIVE INTERACTIVE HISTORICAL ANALOG ENGINE ---
+    # --- LIVE INTERACTIVE HISTORICAL ANALOG OVERLAY WITH STRATEGY DOTS ---
     st.markdown("---")
-    st.subheader("Live Bear-Market Analog Overlay (1929 vs. 2000 vs. 2008 vs. 2022 vs. Present)")
+    st.subheader("Live Bear-Market Analog Overlay & Historical Signal Dots")
 
-    # Auto-detect recent 180-day peak as default anchor
     recent_peak_date = df["SPX"].tail(180).idxmax().date()
-    a_col1, a_col2, a_col3 = st.columns([1.2, 1.2, 2.6])
+    a_col1, a_col2, a_col3 = st.columns([1.1, 1.1, 2.8])
     with a_col1:
         anchor_date = st.date_input("Current Cycle Peak Date", value=recent_peak_date)
     with a_col2:
@@ -320,73 +360,106 @@ with t1:
             default=["2000–2002 Dot-Com", "2007–2009 GFC", "2022 Rate Shock"]
         )
 
+    signal_meta = {
+        "Top_Combo_1": ("Top Combo 1 (Inst. Ceiling)", "#ef4444", "triangle-down", 10),
+        "Top_Combo_2": ("Top Combo 2 (Crash-Bounce)",  "#f97316", "triangle-down", 9),
+        "Bot_Combo_A": ("Bottom Combo A (VIX+5DMA)",   "#22c55e", "triangle-up",   10),
+        "Bot_Combo_C": ("Bottom Combo C (Gen. Div)",   "#e879f9", "diamond",       10),
+    }
+    selected_signals = st.multiselect(
+        "Plot Fired Strategy Signals on Curves",
+        list(signal_meta.keys()),
+        default=["Top_Combo_1", "Bot_Combo_A", "Bot_Combo_C"],
+        format_func=lambda k: signal_meta[k][0]
+    )
+
     analog_peaks = {
-        "1929–1932 Crash":  ("1929-09-03", "#ef4444"),
-        "2000–2002 Dot-Com": ("2000-03-24", "#3b82f6"),
-        "2007–2009 GFC":    ("2007-10-09", "#f59e0b"),
-        "2022 Rate Shock":  ("2022-01-03", "#a855f7"),
+        "1929–1932 Crash":   ("1929-09-03", "#ef4444"),
+        "2000–2002 Dot-Com": ("2000-09-01", "#3b82f6"),
+        "2007–2009 GFC":     ("2007-10-09", "#f59e0b"),
+        "2022 Rate Shock":   ("2022-01-03", "#a855f7"),
     }
 
-    # Current path rebased to 100
-    curr_slice = df["SPX"].loc[pd.Timestamp(anchor_date):].head(horizon_days)
+    curr_slice = hist_df.loc[pd.Timestamp(anchor_date):].head(horizon_days).copy()
     if len(curr_slice) > 0:
-        curr_rebased = (curr_slice / curr_slice.iloc[0]) * 100.0
-        curr_days = np.arange(len(curr_rebased))
-    else:
-        curr_rebased = pd.Series(dtype=float)
-        curr_days = np.array([])
+        curr_slice["Rebased"] = (curr_slice["SPX"] / curr_slice["SPX"].iloc[0]) * 100.0
+        curr_slice["Day"] = np.arange(len(curr_slice))
 
     fig_analog = go.Figure()
     match_rows = []
+    # Collect all signal dots across curves so each strategy has 1 clean legend entry
+    sig_buckets = {k: {"x": [], "y": [], "text": []} for k in selected_signals}
+
+    def collect_dots(slice_df, label):
+        for k in selected_signals:
+            hits = slice_df[slice_df[k]]
+            if len(hits) > 0:
+                sig_buckets[k]["x"].extend(hits["Day"].tolist())
+                sig_buckets[k]["y"].extend(hits["Rebased"].tolist())
+                for dt, row in hits.iterrows():
+                    sig_buckets[k]["text"].append(
+                        f"<b>{signal_meta[k][0]}</b><br>{label} | Day {int(row['Day'])} ({dt.strftime('%Y-%m-%d')})<br>Drawdown: {row['Rebased']-100:+.1f}%"
+                    )
 
     for name in selected_analogs:
         p_date, color = analog_peaks[name]
-        h_slice = hist_spx.loc[pd.Timestamp(p_date):].head(horizon_days)
+        h_slice = hist_df.loc[pd.Timestamp(p_date):].head(horizon_days).copy()
         if len(h_slice) > 5:
-            h_rebased = (h_slice / h_slice.iloc[0]) * 100.0
-            h_days = np.arange(len(h_rebased))
+            h_slice["Rebased"] = (h_slice["SPX"] / h_slice["SPX"].iloc[0]) * 100.0
+            h_slice["Day"] = np.arange(len(h_slice))
+
             fig_analog.add_trace(go.Scatter(
-                x=h_days, y=h_rebased.values, mode="lines", name=name,
+                x=h_slice["Day"], y=h_slice["Rebased"], mode="lines", name=name,
                 line=dict(color=color, width=1.8), opacity=0.75,
                 customdata=h_slice.index.strftime("%Y-%m-%d"),
                 hovertemplate=f"<b>{name}</b><br>Day %{{x}} (%{{customdata}})<br>Rebased: %{{y:.1f}}<extra></extra>"
             ))
+            collect_dots(h_slice, name)
 
-            # Analog Match Metrics
-            overlap = min(len(curr_rebased), len(h_rebased))
+            overlap = min(len(curr_slice), len(h_slice))
             if overlap >= 5:
-                corr = np.corrcoef(curr_rebased.values[:overlap], h_rebased.values[:overlap])[0, 1]
-                hist_dd_at_day = h_rebased.values[overlap - 1] - 100.0
-                curr_dd = curr_rebased.values[-1] - 100.0
-                # Next 20-day forward move in that historical crisis
-                fwd_idx = min(overlap - 1 + 20, len(h_rebased) - 1)
-                hist_fwd_20d = (h_rebased.values[fwd_idx] / h_rebased.values[overlap - 1] - 1) * 100.0
+                corr = np.corrcoef(curr_slice["Rebased"].values[:overlap], h_slice["Rebased"].values[:overlap])[0, 1]
+                hist_dd = h_slice["Rebased"].values[overlap - 1] - 100.0
+                curr_dd = curr_slice["Rebased"].values[-1] - 100.0
+                fwd_idx = min(overlap - 1 + 20, len(h_slice) - 1)
+                hist_fwd = (h_slice["Rebased"].values[fwd_idx] / h_slice["Rebased"].values[overlap - 1] - 1) * 100.0
                 match_rows.append({
                     "Historical Crisis": name,
                     "Current Day": overlap - 1,
                     "2026 Drawdown": f"{curr_dd:+.1f}%",
-                    "Analog Drawdown (Same Day)": f"{hist_dd_at_day:+.1f}%",
+                    "Analog Drawdown (Same Day)": f"{hist_dd:+.1f}%",
                     "Path Correlation": f"{corr:.2f}",
-                    "Historical Next 20d Move": f"{hist_fwd_20d:+.1f}%"
+                    "Historical Next 20d Move": f"{hist_fwd:+.1f}%"
                 })
 
-    if len(curr_rebased) > 0:
+    if len(curr_slice) > 0:
         fig_analog.add_trace(go.Scatter(
-            x=curr_days, y=curr_rebased.values, mode="lines", name="2026 Live SPX",
-            line=dict(color="#22c55e", width=3.2),
+            x=curr_slice["Day"], y=curr_slice["Rebased"], mode="lines", name="2026 Live SPX",
+            line=dict(color="#10b981", width=3.2),
             customdata=curr_slice.index.strftime("%Y-%m-%d"),
             hovertemplate="<b>2026 Live SPX</b><br>Day %{x} (%{customdata})<br>Rebased: %{y:.1f}<extra></extra>"
         ))
+        collect_dots(curr_slice, "2026 Live")
+
+    # Plot color-coded strategy dots on top of all curves
+    for k in selected_signals:
+        if sig_buckets[k]["x"]:
+            label, col, sym, sz = signal_meta[k]
+            fig_analog.add_trace(go.Scatter(
+                x=sig_buckets[k]["x"], y=sig_buckets[k]["y"], mode="markers", name=label,
+                marker=dict(color=col, symbol=sym, size=sz, line=dict(color="white", width=1)),
+                hovertext=sig_buckets[k]["text"], hoverinfo="text"
+            ))
 
     fig_analog.add_hline(y=100, line_dash="dot", line_color="gray")
     fig_analog.update_layout(
-        height=440, template="plotly_dark",
+        height=480, template="plotly_dark",
         xaxis_title="Trading Days Since Cycle Peak (Day 0 = Peak)",
         yaxis_title="Rebased S&P 500 (Peak = 100)",
-        margin=dict(l=20, r=20, t=20, b=20),
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
+        margin=dict(l=20, r=20, t=25, b=20),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0)
     )
-    st.plotly_chart(fig_analog, use_container_width=True)
+    st.plotly_chart(fig_analog, use_container_width=True, theme=None)
 
     if match_rows:
         st.dataframe(pd.DataFrame(match_rows), use_container_width=True, hide_index=True)
@@ -433,4 +506,4 @@ with t4:
     fig.add_trace(go.Scatter(x=df.index, y=df["BAMLH0A0HYM2"], name="HY OAS (%)", line=dict(color="lime")), row=3, col=1)
     fig.add_trace(go.Scatter(x=df.index, y=df["DFII10"], name="10Y TIPS (%)", line=dict(color="yellow")), row=3, col=1)
     fig.update_layout(height=750, template="plotly_dark", margin=dict(l=20, r=20, t=40, b=20))
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, use_container_width=True, theme=None)
