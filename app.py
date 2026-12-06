@@ -108,23 +108,37 @@ def load_live_data():
 
     return df
 
-# --- 2. HISTORICAL SPX + VIX SIGNAL ENGINE (24-hr cache) ---
+# --- 2. REFINED HISTORICAL SPX + VIX SIGNAL ENGINE (24-hr cache) ---
 @st.cache_data(ttl=86400)
 def load_historical_signals():
     raw_spx = yf.download("^GSPC", start="1929-01-01", auto_adjust=False, progress=False)
     raw_vix = yf.download("^VIX", start="1990-01-01", auto_adjust=False, progress=False)
 
     h = pd.DataFrame()
-    h["SPX"] = extract_series(raw_spx, "Close")
+    h["SPX"]   = extract_series(raw_spx, "Close")
+    h["SPX_H"] = extract_series(raw_spx, "High")
+    h["SPX_L"] = extract_series(raw_spx, "Low")
     h.index = pd.to_datetime(h.index)
+
     vix_s = extract_series(raw_vix, "Close")
     vix_s.index = pd.to_datetime(vix_s.index)
     h["VIX"] = vix_s.reindex(h.index)
 
     h["SMA5"]   = h["SPX"].rolling(5).mean()
+    h["SMA20"]  = h["SPX"].rolling(20).mean()
     h["SMA50"]  = h["SPX"].rolling(50).mean()
     h["SMA200"] = h["SPX"].rolling(200).mean()
 
+    # 14-Day ATR
+    prev_c = h["SPX"].shift(1)
+    tr = pd.concat([
+        h["SPX_H"] - h["SPX_L"],
+        (h["SPX_H"] - prev_c).abs(),
+        (h["SPX_L"] - prev_c).abs()
+    ], axis=1).max(axis=1)
+    h["ATR14"] = tr.rolling(14).mean()
+
+    # 14-Day RSI
     delta = h["SPX"].diff()
     gain = delta.clip(lower=0).rolling(14).mean()
     loss = (-delta.clip(upper=0)).rolling(14).mean()
@@ -135,31 +149,41 @@ def load_historical_signals():
     h["VIX_BB_UP"] = h["VIX_SMA20"] + 2 * h["VIX_STD20"]
     h["VIX_BB_DN"] = h["VIX_SMA20"] - 2 * h["VIX_STD20"]
 
-    # Historical Signal Rules
+    # --- REFINED STRUCTURAL & REGIME GATES ---
+    bear_regime  = (h["SPX"] < h["SMA200"]) | (h["SMA50"] < h["SMA200"])
     ma_declining = (h["SMA200"] < h["SMA200"].shift(20)) | (h["SMA50"] < h["SMA50"].shift(10))
-    near_50  = ((h["SPX"] - h["SMA50"]).abs() / h["SMA50"]) < 0.015
-    near_200 = ((h["SPX"] - h["SMA200"]).abs() / h["SMA200"]) < 0.015
-    tagged_5d = (near_50 | near_200).rolling(5).max() > 0
-    broke_5d = (h["SPX"] < h["SMA5"]) & (h["SPX"].shift(1) >= h["SMA5"].shift(1))
-    reclaim_5d = (h["SPX"] > h["SMA5"]) & (h["SPX"].shift(1) <= h["SMA5"].shift(1))
 
-    # Top Combo 1: Institutional Ceiling
-    h["Top_Combo_1"] = debounce(ma_declining & tagged_5d & h["RSI14"].between(55, 68) & broke_5d, 8)
+    # ATR-normalized MA tag (within 1.5x ATR of 50 or 200-DMA in last 5 days)
+    near_50_atr  = (h["SPX"] - h["SMA50"]).abs() <= (1.5 * h["ATR14"])
+    near_200_atr = (h["SPX"] - h["SMA200"]).abs() <= (1.5 * h["ATR14"])
+    tagged_5d    = (near_50_atr | near_200_atr).rolling(5).max() > 0
 
-    # Top Combo 2: Crash-Bounce Short
-    vix_comp = (h["VIX"] <= h["VIX_BB_DN"]) | (h["VIX"] < h["VIX_SMA20"] * 0.85)
-    h["Top_Combo_2"] = debounce(ma_declining & tagged_5d & vix_comp, 8)
+    # Structural breaks (replaces noisy 1-day 5-DMA cross)
+    broke_3d_low  = h["SPX"] < h["SPX_L"].rolling(3).min().shift(1)
+    broke_2d_high = h["SPX"] > h["SPX_H"].rolling(2).max().shift(1)
 
-    # Bottom Combo A (Proxy): VIX spiked > Upper BB in last 5d, cools back inside + 5-DMA reclaim
-    vix_spiked_5d = (h["VIX"] > h["VIX_BB_UP"]).rolling(5).max() > 0
-    vix_cool = vix_spiked_5d & (h["VIX"] <= h["VIX_BB_UP"])
-    h["Bot_Combo_A"] = debounce(vix_cool & reclaim_5d & (h["SPX"] < h["SMA50"]), 8)
+    # Top Combo 1 (Refined): Bear regime + Declining MA + ATR tag + RSI 52-68 + 3-day low break
+    rsi_ceil_5d = h["RSI14"].between(52, 68).rolling(5).max() > 0
+    h["Top_Combo_1"] = debounce(bear_regime & ma_declining & tagged_5d & rsi_ceil_5d & broke_3d_low, 10)
 
-    # Bottom Combo C: Generational VIX Divergence (60d Lower Low + VIX Lower High while VIX > 25)
-    spx_60_low = h["SPX"] <= h["SPX"].rolling(60).min().shift(1)
-    vix_low_hi = (h["VIX"] < h["VIX"].rolling(60).max() * 0.92) & (h["VIX"] > 25)
-    h["Bot_Combo_C"] = debounce(spx_60_low & vix_low_hi, 12)
+    # Top Combo 2 (Refined): Bear regime + Declining MA + ATR tag + VIX compressed + 3-day low break
+    vix_comp = ((h["VIX"] <= h["VIX_BB_DN"]) | (h["VIX"] < h["VIX_SMA20"] * 0.85)).rolling(5).max() > 0
+    h["Top_Combo_2"] = debounce(bear_regime & ma_declining & tagged_5d & vix_comp & broke_3d_low, 10)
 
+    # Bottom Combo A (Refined): >=7% 20d drawdown + RSI < 32 (washout proxy) + VIX cooling + 2-day high break
+    dd_20d       = (h["SPX"] / h["SPX"].rolling(20).max() - 1) <= -0.07
+    washed_out   = (dd_20d & (h["RSI14"] < 32)).rolling(6).max() > 0
+    vix_cool     = ((h["VIX"] > h["VIX_BB_UP"]).rolling(6).max() > 0) & (h["VIX"] <= h["VIX_BB_UP"])
+    h["Bot_Combo_A"] = debounce(washed_out & vix_cool & broke_2d_high, 10)
+
+    # Bottom Combo C (Refined): 60d lower low + VIX lower high + RSI higher low + 2-day high confirmation
+    spx_60_low   = (h["SPX"] <= h["SPX"].rolling(60).min().shift(1)).rolling(5).max() > 0
+    vix_low_hi   = (h["VIX"] < h["VIX"].rolling(60).max() * 0.90) & (h["VIX"] > 22)
+    rsi_hi_low   = h["RSI14"] > h["RSI14"].rolling(60).min() + 3.0
+    h["Bot_Combo_C"] = debounce(spx_60_low & vix_low_hi & rsi_hi_low & broke_2d_high, 15)
+
+    # 20-Day Forward Return for Live Backtest Scoring
+    h["Fwd_20d_Ret"] = (h["SPX"].shift(-20) / h["SPX"] - 1) * 100.0
     return h
 
 df = load_live_data()
@@ -192,7 +216,7 @@ if sim_on:
     last["VIX_Ratio"] = last["VIX"] / last["VIX3M"]
     last["RSI14"] = np.clip(last["RSI14"] + sim_spx_pct * 2.2, 5, 95)
 
-# --- 4. SIGNAL & PROXIMITY CALCULATIONS ---
+# --- 4. LIVE SIGNAL & PROXIMITY CALCULATIONS (ALIGNED WITH REFINED RULES) ---
 credit_stress = last["BAMLH0A0HYM2"] > last["HY_SMA20"]
 rate_stress   = (last["DFII10"] > last["TIPS_SMA20"]) or (last["DXY"] > last["DXY_SMA20"])
 macro_headwind = credit_stress or rate_stress
@@ -203,37 +227,45 @@ active_regime = (
     "Orderly / Macro Tailwind"
 )
 
+# Structural levels
+prior_3d_low  = df["SPX_L"].iloc[-4:-1].min()
+prior_2d_high = df["SPX_H"].iloc[-3:-1].max()
+broke_3d_low_live  = last["SPX"] < prior_3d_low
+broke_2d_high_live = last["SPX"] > prior_2d_high
+
 # Bottom Combo A
 b_a1 = spx_above_50 < 10.0
 vix_inv_10d = (df["VIX_Ratio"].tail(10).max() >= 1.0) or (last["VIX_Ratio"] >= 1.0)
 vix_recross = vix_inv_10d and (last["VIX_Ratio"] < 1.0)
 b_a2 = vix_recross or (prev["VIX"] > prev["VIX_BB_UP"] and last["VIX"] <= last["VIX_BB_UP"])
-b_a3 = (last["SPX"] > last["SMA5"]) and (prev["SPX"] <= prev["SMA5"])
+b_a3 = broke_2d_high_live
 b_a4 = not credit_freezing
 combo_a_score = int(round(sum([b_a1, b_a2, b_a3, b_a4]) / 4 * 100))
 combo_a = all([b_a1, b_a2, b_a3, b_a4])
 
 # Bottom Combo C
-b_c1 = last["SPX"] <= df["SPX"].tail(61).iloc[:-1].min()
-b_c2 = last["VIX"] < (df["VIX"].tail(60).max() * 0.92)
-b_c3 = nylo_improving
-combo_c_score = int(round(sum([b_c1, b_c2, b_c3]) / 3 * 100))
-combo_c = all([b_c1, b_c2, b_c3])
+low_60 = df["SPX"].tail(61).iloc[:-1].min()
+b_c1 = (df["SPX"].tail(5).min() <= low_60) or (last["SPX"] <= low_60)
+b_c2 = last["VIX"] < (df["VIX"].tail(60).max() * 0.90)
+b_c3 = nylo_improving or (last["RSI14"] > df["RSI14"].tail(60).min() + 3.0)
+b_c4 = broke_2d_high_live
+combo_c_score = int(round(sum([b_c1, b_c2, b_c3, b_c4]) / 4 * 100))
+combo_c = all([b_c1, b_c2, b_c3, b_c4])
 
 # Top Combo 1 & 3
 t1_c1 = (last["SMA200"] < df["SMA200"].iloc[-20]) or (last["SMA50"] < df["SMA50"].iloc[-10])
 recent_5 = df.tail(5)
-tagged_50  = ((recent_5["SPX"] - recent_5["SMA50"]).abs() / recent_5["SMA50"] < 0.015).any()
-tagged_200 = ((recent_5["SPX"] - recent_5["SMA200"]).abs() / recent_5["SMA200"] < 0.015).any()
+tagged_50  = ((recent_5["SPX"] - recent_5["SMA50"]).abs() <= (1.5 * recent_5["ATR14"])).any()
+tagged_200 = ((recent_5["SPX"] - recent_5["SMA200"]).abs() <= (1.5 * recent_5["ATR14"])).any()
 t1_c2 = tagged_50 or tagged_200
-t1_c3 = 55.0 <= last["RSI14"] <= 68.0
-t1_c4 = (last["SPX"] < last["SMA5"]) and (prev["SPX"] >= prev["SMA5"])
+t1_c3 = (recent_5["RSI14"].between(52, 68).any()) or (52.0 <= last["RSI14"] <= 68.0)
+t1_c4 = broke_3d_low_live
 top_1_score = int(round(sum([t1_c1, t1_c2, t1_c3, t1_c4]) / 4 * 100))
 top_1 = all([t1_c1, t1_c2, t1_c3, t1_c4])
 
 t2_c3 = (last["VIX"] <= last["VIX_BB_DN"]) or (last["VIX"] < last["VIX_SMA20"] * 0.85)
-top_2_score = int(round(sum([t1_c1, t1_c2, t2_c3]) / 3 * 100))
-top_2 = all([t1_c1, t1_c2, t2_c3])
+top_2_score = int(round(sum([t1_c1, t1_c2, t2_c3, t1_c4]) / 4 * 100))
+top_2 = all([t1_c1, t1_c2, t2_c3, t1_c4])
 
 top_3_score = int(round((sum([t1_c1, t1_c2, t1_c3, t1_c4, macro_headwind]) / 5) * 100))
 top_3 = top_1 and macro_headwind
@@ -280,11 +312,11 @@ with t1:
     closest_val = scores[closest_name]
 
     if combo_c:
-        st.success("🟢 **STANCE: GENERATIONAL BOTTOM TRIGGERED (Combo C)** — 100% Historical Hit Rate (3/3). Deploy core long tranches.")
+        st.success("🟢 **STANCE: GENERATIONAL BOTTOM TRIGGERED (Combo C)** — Deploy core long tranches.")
     elif combo_a:
-        st.success(f"🟢 **STANCE: TACTICAL SWING BUY TRIGGERED (Combo A)** — ~83% Hit Rate. 2x ATR Stop: **{last['SPX'] - 2*last['ATR14']:,.1f}** | Target (50-DMA): **{last['SMA50']:,.1f}**")
+        st.success(f"🟢 **STANCE: TACTICAL SWING BUY TRIGGERED (Combo A)** — 2x ATR Stop: **{last['SPX'] - 2*last['ATR14']:,.1f}** | Target (50-DMA): **{last['SMA50']:,.1f}**")
     elif top_3:
-        st.error(f"🔴 **STANCE: HIGH-CONVICTION BEAR RALLY TOP (Top Combo 3)** — ~95% Hit Rate. 2x ATR Stop: **{last['SPX'] + 2*last['ATR14']:,.1f}**")
+        st.error(f"🔴 **STANCE: HIGH-CONVICTION BEAR RALLY TOP (Top Combo 3)** — 2x ATR Stop: **{last['SPX'] + 2*last['ATR14']:,.1f}**")
     elif top_1 or top_2:
         st.warning(f"🟠 **STANCE: BEAR RALLY TOP TRIGGERED ({'Combo 1' if top_1 else 'Combo 2'})** — 2x ATR Stop: **{last['SPX'] + 2*last['ATR14']:,.1f}**")
     else:
@@ -296,44 +328,45 @@ with t1:
     col_l, col_r = st.columns(2)
     with col_l:
         st.subheader("Bottom-Calling Combos")
-        st.markdown(f"**Combo A: Tactical Swing (~83% Hit Rate)** — `{combo_a_score}% Ready`")
+        st.markdown(f"**Combo A: Tactical Swing** — `{combo_a_score}% Ready`")
         st.progress(combo_a_score / 100)
-        dist_5dma = last["SMA5"] - last["SPX"]
+        dist_2d_hi = prior_2d_high - last["SPX"]
         st.markdown("\n".join([
             chk(b_a1, f"Breadth Washout (<10%): **{spx_above_50:.1f}%**"),
             chk(b_a2, f"VIX Cooling / Re-Cross (<1.0 or inside Upper BB): **{last['VIX_Ratio']:.3f}**"),
-            chk(b_a3, f"SPX Reclaims 5-DMA ({last['SMA5']:,.1f}): **{'Above' if last['SPX']>last['SMA5'] else f'Needs +{dist_5dma:,.1f} pts'}**"),
+            chk(b_a3, f"Close > Prior 2-Day High ({prior_2d_high:,.1f}): **{'Confirmed' if b_a3 else f'Needs +{dist_2d_hi:,.1f} pts'}**"),
             chk(b_a4, f"No Funding/Repo Freeze Veto: **{'Clear' if b_a4 else 'VETOED'}**"),
         ]))
 
         st.markdown("---")
-        st.markdown(f"**Combo C: Generational Bottom (100% — 3/3)** — `{combo_c_score}% Ready`")
+        st.markdown(f"**Combo C: Generational Bottom** — `{combo_c_score}% Ready`")
         st.progress(combo_c_score / 100)
-        low_60 = df["SPX"].tail(61).iloc[:-1].min()
         st.markdown("\n".join([
-            chk(b_c1, f"SPX 60-Day Lower Low (below {low_60:,.1f}): **{last['SPX']:,.1f}**"),
-            chk(b_c2, f"VIX Lower High (<92% of 60d max {df['VIX'].tail(60).max():.1f}): **{last['VIX']:.1f}**"),
-            chk(b_c3, f"NYSE 52W Lows Improving (NYLO): **{'Yes' if b_c3 else 'No'}**"),
+            chk(b_c1, f"SPX 60-Day Lower Low in last 5d (below {low_60:,.1f}): **{last['SPX']:,.1f}**"),
+            chk(b_c2, f"VIX Lower High (<90% of 60d max {df['VIX'].tail(60).max():.1f}): **{last['VIX']:.1f}**"),
+            chk(b_c3, f"Dual Divergence (NYLO or RSI Higher Low): **{'Yes' if b_c3 else 'No'}**"),
+            chk(b_c4, f"2-Day High Confirmation Break ({prior_2d_high:,.1f})"),
         ]))
 
     with col_r:
         st.subheader("Top-Calling Combos (Bear Rallies)")
-        st.markdown(f"**Top Combo 1 & 3: Institutional Ceiling (~86% / ~95% Macro)** — `{top_1_score}%` / `{top_3_score}%`")
+        st.markdown(f"**Top Combo 1 & 3: Institutional Ceiling** — `{top_1_score}%` / `{top_3_score}%`")
         st.progress(top_3_score / 100)
         st.markdown("\n".join([
             chk(t1_c1, f"Declining 50/200-DMA Trend: **{'Declining' if t1_c1 else 'Rising'}**"),
-            chk(t1_c2, f"Tagged 50-DMA ({last['SMA50']:,.0f}) or 200-DMA ({last['SMA200']:,.0f}) in last 5d"),
-            chk(t1_c3, f"14-Day RSI in Bear Ceiling (55–68): **{last['RSI14']:.1f}**"),
-            chk(t1_c4, f"Closed Back Below 5-DMA ({last['SMA5']:,.1f})"),
+            chk(t1_c2, f"ATR-Band Tag (1.5x ATR of 50D {last['SMA50']:,.0f} or 200D {last['SMA200']:,.0f}) in 5d"),
+            chk(t1_c3, f"14-Day RSI in Bear Ceiling (52–68) in 5d: **{last['RSI14']:.1f}**"),
+            chk(t1_c4, f"Close < Prior 3-Day Low ({prior_3d_low:,.1f})"),
             chk(macro_headwind, f"Macro Filter Stressing (Combo 3): **{active_regime}**"),
         ]))
 
         st.markdown("---")
-        st.markdown(f"**Top Combo 2: Crash-Bounce Short (~82% Hit Rate)** — `{top_2_score}% Ready`")
+        st.markdown(f"**Top Combo 2: Crash-Bounce Short** — `{top_2_score}% Ready`")
         st.progress(top_2_score / 100)
         st.markdown("\n".join([
-            chk(t1_c1 and t1_c2, "Declining MA + Tagged within 5 trading days"),
+            chk(t1_c1 and t1_c2, "Declining MA + ATR-Band Tag within 5 trading days"),
             chk(t2_c3, f"VIX Compressed (<Lower BB {last['VIX_BB_DN']:.1f} or >15% below 20D): **{last['VIX']:.1f}**"),
+            chk(t1_c4, f"Close < Prior 3-Day Low ({prior_3d_low:,.1f})"),
         ]))
 
     st.markdown("---")
@@ -345,7 +378,7 @@ with t1:
 
     # --- LIVE INTERACTIVE HISTORICAL ANALOG OVERLAY WITH STRATEGY DOTS ---
     st.markdown("---")
-    st.subheader("Live Bear-Market Analog Overlay & Historical Signal Dots")
+    st.subheader("Live Bear-Market Analog Overlay & Refined Signal Dots")
 
     recent_peak_date = df["SPX"].tail(180).idxmax().date()
     a_col1, a_col2, a_col3 = st.columns([1.1, 1.1, 2.8])
@@ -363,8 +396,8 @@ with t1:
     signal_meta = {
         "Top_Combo_1": ("Top Combo 1 (Inst. Ceiling)", "#ef4444", "triangle-down", 10),
         "Top_Combo_2": ("Top Combo 2 (Crash-Bounce)",  "#f97316", "triangle-down", 9),
-        "Bot_Combo_A": ("Bottom Combo A (VIX+5DMA)",   "#22c55e", "triangle-up",   10),
-        "Bot_Combo_C": ("Bottom Combo C (Gen. Div)",   "#e879f9", "diamond",       10),
+        "Bot_Combo_A": ("Bottom Combo A (Washout+VIX)", "#22c55e", "triangle-up",   10),
+        "Bot_Combo_C": ("Bottom Combo C (Dual Div)",    "#e879f9", "diamond",       10),
     }
     selected_signals = st.multiselect(
         "Plot Fired Strategy Signals on Curves",
@@ -387,7 +420,6 @@ with t1:
 
     fig_analog = go.Figure()
     match_rows = []
-    # Collect all signal dots across curves so each strategy has 1 clean legend entry
     sig_buckets = {k: {"x": [], "y": [], "text": []} for k in selected_signals}
 
     def collect_dots(slice_df, label):
@@ -397,8 +429,10 @@ with t1:
                 sig_buckets[k]["x"].extend(hits["Day"].tolist())
                 sig_buckets[k]["y"].extend(hits["Rebased"].tolist())
                 for dt, row in hits.iterrows():
+                    fwd_str = f"{row['Fwd_20d_Ret']:+.1f}%" if pd.notna(row["Fwd_20d_Ret"]) else "N/A"
                     sig_buckets[k]["text"].append(
-                        f"<b>{signal_meta[k][0]}</b><br>{label} | Day {int(row['Day'])} ({dt.strftime('%Y-%m-%d')})<br>Drawdown: {row['Rebased']-100:+.1f}%"
+                        f"<b>{signal_meta[k][0]}</b><br>{label} | Day {int(row['Day'])} ({dt.strftime('%Y-%m-%d')})<br>"
+                        f"Drawdown: {row['Rebased']-100:+.1f}% | 20d Fwd: {fwd_str}"
                     )
 
     for name in selected_analogs:
@@ -441,7 +475,6 @@ with t1:
         ))
         collect_dots(curr_slice, "2026 Live")
 
-    # Plot color-coded strategy dots on top of all curves
     for k in selected_signals:
         if sig_buckets[k]["x"]:
             label, col, sym, sz = signal_meta[k]
@@ -462,7 +495,32 @@ with t1:
     st.plotly_chart(fig_analog, use_container_width=True, theme=None)
 
     if match_rows:
+        st.markdown("#### Analog Path Comparison")
         st.dataframe(pd.DataFrame(match_rows), use_container_width=True, hide_index=True)
+
+    # --- LIVE BACKTEST SCORECARD FOR SELECTED CRISES ---
+    bt_rows = []
+    for k in selected_signals:
+        is_top = k.startswith("Top_")
+        rets = []
+        for name in selected_analogs:
+            p_date, _ = analog_peaks[name]
+            sub = hist_df.loc[pd.Timestamp(p_date):].head(horizon_days)
+            hits = sub[sub[k]]["Fwd_20d_Ret"].dropna()
+            rets.extend(hits.tolist())
+        if rets:
+            arr = np.array(rets)
+            wins = (arr <= -3.0).sum() if is_top else (arr >= 3.0).sum()
+            bt_rows.append({
+                "Strategy": signal_meta[k][0],
+                "Direction": "Short (Top)" if is_top else "Long (Bottom)",
+                "Signals Fired": len(arr),
+                "20d Win Rate (≥3% Move)": f"{wins / len(arr) * 100:.0f}%",
+                "Avg 20d Forward SPX": f"{arr.mean():+.1f}%"
+            })
+    if bt_rows:
+        st.markdown("#### Live Backtest Stats (Across Selected Crises)")
+        st.dataframe(pd.DataFrame(bt_rows), use_container_width=True, hide_index=True)
 
 # ================= TAB 2: SAME-DAY PEAK VIX (>48) =================
 with t2:
