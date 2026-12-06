@@ -16,7 +16,7 @@ def extract_series(df_or_s, col_name=None):
         return s.iloc[:, 0].dropna() if isinstance(s, pd.DataFrame) else s.dropna()
     return df_or_s.iloc[:, 0].dropna()
 
-# --- HELPER: DEBOUNCE SIGNALS (prevents overlapping dot clusters) ---
+# --- HELPER: DEBOUNCE SIGNALS ---
 def debounce(series, cooldown=7):
     arr = series.fillna(False).values
     out = np.zeros(len(arr), dtype=bool)
@@ -31,8 +31,9 @@ def debounce(series, cooldown=7):
 @st.cache_data(ttl=900)
 def load_live_data():
     tickers = [
-        "^GSPC", "^VIX", "^VIX3M", "^VIX9D", "^VVIX",
-        "^MOVE", "DX-Y.NYB", "GC=F", "SI=F", "GDX", "GLD", "HYG"
+        "^GSPC", "^VIX", "^VIX3M", "^VIX9D", "^VVIX", "^MOVE",
+        "DX-Y.NYB", "GC=F", "SI=F", "GDX", "GLD",
+        "HYG", "IEF", "RSP", "SPY", "SMH"
     ]
     raw = yf.download(tickers, period="2y", auto_adjust=False, progress=False)
     close_df = raw["Close"] if "Close" in raw else raw
@@ -41,7 +42,8 @@ def load_live_data():
     col_map = {
         "^GSPC": "SPX", "^VIX": "VIX", "^VIX3M": "VIX3M", "^VIX9D": "VIX9D",
         "^VVIX": "VVIX", "^MOVE": "MOVE", "DX-Y.NYB": "DXY",
-        "GC=F": "GOLD", "SI=F": "SILVER", "GDX": "GDX", "GLD": "GLD", "HYG": "HYG"
+        "GC=F": "GOLD", "SI=F": "SILVER", "GDX": "GDX", "GLD": "GLD",
+        "HYG": "HYG", "IEF": "IEF", "RSP": "RSP", "SPY": "SPY", "SMH": "SMH"
     }
     for k, v in col_map.items():
         if k in close_df.columns:
@@ -51,8 +53,12 @@ def load_live_data():
         df["SPX_H"] = extract_series(raw["High"], "^GSPC")
         df["SPX_L"] = extract_series(raw["Low"], "^GSPC")
     else:
-        df["SPX_H"] = df["SPX"]
-        df["SPX_L"] = df["SPX"]
+        df["SPX_H"], df["SPX_L"] = df["SPX"], df["SPX"]
+
+    if "Volume" in raw and "SPY" in raw["Volume"].columns:
+        df["SPY_VOL"] = extract_series(raw["Volume"], "SPY")
+    else:
+        df["SPY_VOL"] = np.nan
 
     def fred_csv(series_id):
         url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}"
@@ -71,7 +77,7 @@ def load_live_data():
 
     df = df.ffill().dropna(subset=["SPX", "VIX"])
 
-    # Technicals
+    # Core Technicals
     df["SMA5"]   = df["SPX"].rolling(5).mean()
     df["SMA20"]  = df["SPX"].rolling(20).mean()
     df["SMA50"]  = df["SPX"].rolling(50).mean()
@@ -88,8 +94,7 @@ def load_live_data():
     delta = df["SPX"].diff()
     gain = delta.clip(lower=0).rolling(14).mean()
     loss = (-delta.clip(upper=0)).rolling(14).mean()
-    rs = gain / loss.replace(0, np.nan)
-    df["RSI14"] = 100 - (100 / (1 + rs))
+    df["RSI14"] = 100 - (100 / (1 + (gain / loss.replace(0, np.nan))))
 
     df["VIX_Ratio"]   = df["VIX"] / df["VIX3M"]
     df["VIX9D_Ratio"] = df["VIX9D"] / df["VIX"]
@@ -98,6 +103,20 @@ def load_live_data():
     df["VIX_BB_UP"]   = df["VIX_SMA20"] + 2 * df["VIX_STD20"]
     df["VIX_BB_DN"]   = df["VIX_SMA20"] - 2 * df["VIX_STD20"]
 
+    # Modern 5-Layer Ratios & Volume
+    df["HYG_IEF"]     = df["HYG"] / df["IEF"]
+    df["HYG_IEF_20"]  = df["HYG_IEF"].rolling(20).mean()
+    df["HYG_IEF_5"]   = df["HYG_IEF"].rolling(5).mean()
+    df["RSP_SPY"]     = df["RSP"] / df["SPY"]
+    df["RSP_SPY_20"]  = df["RSP_SPY"].rolling(20).mean()
+    df["RSP_SPY_5"]   = df["RSP_SPY"].rolling(5).mean()
+    df["SMH_SPY"]     = df["SMH"] / df["SPY"]
+    df["SMH_SPY_20"]  = df["SMH_SPY"].rolling(20).mean()
+    df["SMH_SPY_5"]   = df["SMH_SPY"].rolling(5).mean()
+    df["SPY_VOL_5"]   = df["SPY_VOL"].rolling(5).mean()
+    df["SPY_VOL_20"]  = df["SPY_VOL"].rolling(20).mean()
+
+    # Gold & Macro
     df["GSR"]         = df["GOLD"] / df["SILVER"]
     df["GDX_GLD"]     = df["GDX"] / df["GLD"]
     df["GOLD_SMA200"] = df["GOLD"].rolling(200).mean()
@@ -108,11 +127,14 @@ def load_live_data():
 
     return df
 
-# --- 2. REFINED HISTORICAL SPX + VIX SIGNAL ENGINE (24-hr cache) ---
+# --- 2. HISTORICAL ENGINE: LEGACY + MODERN 10-PT CONFLUENCE (24-hr cache) ---
 @st.cache_data(ttl=86400)
 def load_historical_signals():
     raw_spx = yf.download("^GSPC", start="1929-01-01", auto_adjust=False, progress=False)
-    raw_vix = yf.download("^VIX", start="1990-01-01", auto_adjust=False, progress=False)
+    raw_mod = yf.download(
+        ["^VIX", "^VIX9D", "^VVIX", "HYG", "IEF", "RSP", "SPY", "SMH"],
+        start="1990-01-01", auto_adjust=False, progress=False
+    )
 
     h = pd.DataFrame()
     h["SPX"]   = extract_series(raw_spx, "Close")
@@ -120,16 +142,31 @@ def load_historical_signals():
     h["SPX_L"] = extract_series(raw_spx, "Low")
     h.index = pd.to_datetime(h.index)
 
-    vix_s = extract_series(raw_vix, "Close")
-    vix_s.index = pd.to_datetime(vix_s.index)
-    h["VIX"] = vix_s.reindex(h.index)
+    mod_close = raw_mod["Close"] if "Close" in raw_mod else raw_mod
+    for tk, col in [
+        ("^VIX", "VIX"), ("^VIX9D", "VIX9D"), ("^VVIX", "VVIX"),
+        ("HYG", "HYG"), ("IEF", "IEF"), ("RSP", "RSP"), ("SPY", "SPY"), ("SMH", "SMH")
+    ]:
+        if tk in mod_close.columns:
+            s = extract_series(mod_close, tk)
+            s.index = pd.to_datetime(s.index)
+            h[col] = s.reindex(h.index)
+        else:
+            h[col] = np.nan
 
+    if "Volume" in raw_mod and "SPY" in raw_mod["Volume"].columns:
+        sv = extract_series(raw_mod["Volume"], "SPY")
+        sv.index = pd.to_datetime(sv.index)
+        h["SPY_VOL"] = sv.reindex(h.index)
+    else:
+        h["SPY_VOL"] = np.nan
+
+    # Base Technicals
     h["SMA5"]   = h["SPX"].rolling(5).mean()
     h["SMA20"]  = h["SPX"].rolling(20).mean()
     h["SMA50"]  = h["SPX"].rolling(50).mean()
     h["SMA200"] = h["SPX"].rolling(200).mean()
 
-    # 14-Day ATR
     prev_c = h["SPX"].shift(1)
     tr = pd.concat([
         h["SPX_H"] - h["SPX_L"],
@@ -138,51 +175,96 @@ def load_historical_signals():
     ], axis=1).max(axis=1)
     h["ATR14"] = tr.rolling(14).mean()
 
-    # 14-Day RSI
     delta = h["SPX"].diff()
     gain = delta.clip(lower=0).rolling(14).mean()
     loss = (-delta.clip(upper=0)).rolling(14).mean()
     h["RSI14"] = 100 - (100 / (1 + (gain / loss.replace(0, np.nan))))
 
-    h["VIX_SMA20"] = h["VIX"].rolling(20).mean()
-    h["VIX_STD20"] = h["VIX"].rolling(20).std()
-    h["VIX_BB_UP"] = h["VIX_SMA20"] + 2 * h["VIX_STD20"]
-    h["VIX_BB_DN"] = h["VIX_SMA20"] - 2 * h["VIX_STD20"]
+    h["VIX_SMA20"]   = h["VIX"].rolling(20).mean()
+    h["VIX_STD20"]   = h["VIX"].rolling(20).std()
+    h["VIX_BB_UP"]   = h["VIX_SMA20"] + 2 * h["VIX_STD20"]
+    h["VIX_BB_DN"]   = h["VIX_SMA20"] - 2 * h["VIX_STD20"]
+    h["VIX9D_Ratio"] = h["VIX9D"] / h["VIX"]
 
-    # --- REFINED STRUCTURAL & REGIME GATES ---
+    # Modern Ratios
+    h["HYG_IEF"]    = h["HYG"] / h["IEF"]
+    h["RSP_SPY"]    = h["RSP"] / h["SPY"]
+    h["SMH_SPY"]    = h["SMH"] / h["SPY"]
+    h["SPY_VOL_5"]  = h["SPY_VOL"].rolling(5).mean()
+    h["SPY_VOL_20"] = h["SPY_VOL"].rolling(20).mean()
+
+    # --- LEGACY STRUCTURAL & REGIME GATES ---
     bear_regime  = (h["SPX"] < h["SMA200"]) | (h["SMA50"] < h["SMA200"])
     ma_declining = (h["SMA200"] < h["SMA200"].shift(20)) | (h["SMA50"] < h["SMA50"].shift(10))
-
-    # ATR-normalized MA tag (within 1.5x ATR of 50 or 200-DMA in last 5 days)
     near_50_atr  = (h["SPX"] - h["SMA50"]).abs() <= (1.5 * h["ATR14"])
     near_200_atr = (h["SPX"] - h["SMA200"]).abs() <= (1.5 * h["ATR14"])
     tagged_5d    = (near_50_atr | near_200_atr).rolling(5).max() > 0
 
-    # Structural breaks (replaces noisy 1-day 5-DMA cross)
     broke_3d_low  = h["SPX"] < h["SPX_L"].rolling(3).min().shift(1)
     broke_2d_high = h["SPX"] > h["SPX_H"].rolling(2).max().shift(1)
 
-    # Top Combo 1 (Refined): Bear regime + Declining MA + ATR tag + RSI 52-68 + 3-day low break
+    # Legacy Signals
     rsi_ceil_5d = h["RSI14"].between(52, 68).rolling(5).max() > 0
     h["Top_Combo_1"] = debounce(bear_regime & ma_declining & tagged_5d & rsi_ceil_5d & broke_3d_low, 10)
 
-    # Top Combo 2 (Refined): Bear regime + Declining MA + ATR tag + VIX compressed + 3-day low break
     vix_comp = ((h["VIX"] <= h["VIX_BB_DN"]) | (h["VIX"] < h["VIX_SMA20"] * 0.85)).rolling(5).max() > 0
     h["Top_Combo_2"] = debounce(bear_regime & ma_declining & tagged_5d & vix_comp & broke_3d_low, 10)
 
-    # Bottom Combo A (Refined): >=7% 20d drawdown + RSI < 32 (washout proxy) + VIX cooling + 2-day high break
-    dd_20d       = (h["SPX"] / h["SPX"].rolling(20).max() - 1) <= -0.07
-    washed_out   = (dd_20d & (h["RSI14"] < 32)).rolling(6).max() > 0
-    vix_cool     = ((h["VIX"] > h["VIX_BB_UP"]).rolling(6).max() > 0) & (h["VIX"] <= h["VIX_BB_UP"])
+    dd_20d     = (h["SPX"] / h["SPX"].rolling(20).max() - 1) <= -0.07
+    washed_out = (dd_20d & (h["RSI14"] < 32)).rolling(6).max() > 0
+    vix_cool   = ((h["VIX"] > h["VIX_BB_UP"]).rolling(6).max() > 0) & (h["VIX"] <= h["VIX_BB_UP"])
     h["Bot_Combo_A"] = debounce(washed_out & vix_cool & broke_2d_high, 10)
 
-    # Bottom Combo C (Refined): 60d lower low + VIX lower high + RSI higher low + 2-day high confirmation
-    spx_60_low   = (h["SPX"] <= h["SPX"].rolling(60).min().shift(1)).rolling(5).max() > 0
-    vix_low_hi   = (h["VIX"] < h["VIX"].rolling(60).max() * 0.90) & (h["VIX"] > 22)
-    rsi_hi_low   = h["RSI14"] > h["RSI14"].rolling(60).min() + 3.0
+    spx_60_low = (h["SPX"] <= h["SPX"].rolling(60).min().shift(1)).rolling(5).max() > 0
+    vix_low_hi = (h["VIX"] < h["VIX"].rolling(60).max() * 0.90) & (h["VIX"] > 22)
+    rsi_hi_low = h["RSI14"] > h["RSI14"].rolling(60).min() + 3.0
     h["Bot_Combo_C"] = debounce(spx_60_low & vix_low_hi & rsi_hi_low & broke_2d_high, 15)
 
-    # 20-Day Forward Return for Live Backtest Scoring
+    # --- MODERN 10-POINT WEIGHTED CONFLUENCE ENGINE ---
+    # 1. Credit Divergence (HYG/IEF) — 2.0 pts
+    cred_top = h["HYG_IEF"] < h["HYG_IEF"].rolling(20).mean()
+    cred_bot = (h["HYG_IEF"] > h["HYG_IEF"].rolling(5).mean()) & (h["HYG_IEF"] > h["HYG_IEF"].rolling(20).min() * 1.005)
+    # 2. Auto Breadth (RSP/SPY) — 2.0 pts
+    br_top = h["RSP_SPY"] < h["RSP_SPY"].rolling(20).mean()
+    br_bot = h["RSP_SPY"] > h["RSP_SPY"].rolling(5).mean()
+    # 3. Short-Term Vol Surface (VIX9D/VIX & VVIX) — 2.0 pts
+    vol_top = ((h["VIX9D_Ratio"] < 0.85) | (h["VIX"] <= h["VIX_BB_DN"])).rolling(5).max() > 0
+    vol_bot = (((h["VIX9D_Ratio"] > 1.10).rolling(6).max() > 0) & (h["VIX9D_Ratio"] < 1.0)) | vix_cool
+    # 4. SPY Volume Climax / Drift — 2.0 pts
+    spy_drift_top = h["SPY_VOL_5"] < h["SPY_VOL_20"]
+    spy_climax_bot = ((h["SPX"].diff() < 0) & (h["SPY_VOL"] >= 1.8 * h["SPY_VOL_20"])).rolling(6).max() > 0
+    # 5. Bubble-Leader Canary (SMH/SPY) — 2.0 pts
+    smh_top = h["SMH_SPY"] < h["SMH_SPY"].rolling(20).mean()
+    smh_bot = h["SMH_SPY"] > h["SMH_SPY"].rolling(5).mean()
+
+    # Helper to compute normalized 0-10 score across available modern feeds
+    def calc_10pt(pairs):
+        num = pd.Series(0.0, index=h.index)
+        den = pd.Series(0.0, index=h.index)
+        for cond, avail, wt in pairs:
+            num += cond.fillna(False).astype(float) * wt
+            den += avail.astype(float) * wt
+        return np.where(den >= 4.0, (num / den) * 10.0, np.nan)
+
+    h["Mod_Top_Score"] = calc_10pt([
+        (cred_top, h["HYG_IEF"].notna(), 2.0),
+        (br_top, h["RSP_SPY"].notna(), 2.0),
+        (vol_top, h["VIX"].notna(), 2.0),
+        (spy_drift_top, h["SPY_VOL_20"].notna(), 2.0),
+        (smh_top, h["SMH_SPY"].notna(), 2.0),
+    ])
+    h["Mod_Bot_Score"] = calc_10pt([
+        (cred_bot, h["HYG_IEF"].notna(), 2.0),
+        (br_bot, h["RSP_SPY"].notna(), 2.0),
+        (vol_bot, h["VIX"].notna(), 2.0),
+        (spy_climax_bot, h["SPY_VOL_20"].notna(), 2.0),
+        (smh_bot, h["SMH_SPY"].notna(), 2.0),
+    ])
+
+    # Trigger Modern Signals when Score >= 7.5/10 + Price Structure Confirms
+    h["Mod_Top_10pt"] = debounce(bear_regime & tagged_5d & (h["Mod_Top_Score"] >= 7.5) & broke_3d_low, 10)
+    h["Mod_Bot_10pt"] = debounce(dd_20d.rolling(6).max().gt(0) & (h["Mod_Bot_Score"] >= 7.5) & broke_2d_high, 10)
+
     h["Fwd_20d_Ret"] = (h["SPX"].shift(-20) / h["SPX"] - 1) * 100.0
     return h
 
@@ -195,8 +277,8 @@ if st.sidebar.button("Force Refresh Live Data"):
     st.cache_data.clear()
     st.rerun()
 
-st.sidebar.markdown("### Breadth & Futures Inputs")
-st.sidebar.caption("Enter from TradingView (`S5FI`, `NYLO`, `VX1`):")
+st.sidebar.markdown("### Legacy Breadth & Futures Inputs")
+st.sidebar.caption("Only needed for Legacy Combos & Peak VIX. Modern 10-Pt Engine is 100% automated.")
 spx_above_50 = st.sidebar.slider("% SPX > 50-DMA (INDEX:S5FI)", 0.0, 100.0, 35.0, 0.5)
 nylo_improving = st.sidebar.checkbox("NYSE 52W Lows Making Lower High (NYLO)", value=False)
 vx1_price = st.sidebar.number_input("Front-Month VIX Future (VX1)", value=float(round(df["VIX"].iloc[-1], 2)), step=0.25)
@@ -216,7 +298,7 @@ if sim_on:
     last["VIX_Ratio"] = last["VIX"] / last["VIX3M"]
     last["RSI14"] = np.clip(last["RSI14"] + sim_spx_pct * 2.2, 5, 95)
 
-# --- 4. LIVE SIGNAL & PROXIMITY CALCULATIONS (ALIGNED WITH REFINED RULES) ---
+# --- 4. LIVE SIGNAL COMPUTATIONS (LEGACY + MODERN) ---
 credit_stress = last["BAMLH0A0HYM2"] > last["HY_SMA20"]
 rate_stress   = (last["DFII10"] > last["TIPS_SMA20"]) or (last["DXY"] > last["DXY_SMA20"])
 macro_headwind = credit_stress or rate_stress
@@ -227,23 +309,20 @@ active_regime = (
     "Orderly / Macro Tailwind"
 )
 
-# Structural levels
 prior_3d_low  = df["SPX_L"].iloc[-4:-1].min()
 prior_2d_high = df["SPX_H"].iloc[-3:-1].max()
 broke_3d_low_live  = last["SPX"] < prior_3d_low
 broke_2d_high_live = last["SPX"] > prior_2d_high
 
-# Bottom Combo A
+# Legacy Bottoms
 b_a1 = spx_above_50 < 10.0
 vix_inv_10d = (df["VIX_Ratio"].tail(10).max() >= 1.0) or (last["VIX_Ratio"] >= 1.0)
-vix_recross = vix_inv_10d and (last["VIX_Ratio"] < 1.0)
-b_a2 = vix_recross or (prev["VIX"] > prev["VIX_BB_UP"] and last["VIX"] <= last["VIX_BB_UP"])
+b_a2 = (vix_inv_10d and last["VIX_Ratio"] < 1.0) or (prev["VIX"] > prev["VIX_BB_UP"] and last["VIX"] <= last["VIX_BB_UP"])
 b_a3 = broke_2d_high_live
 b_a4 = not credit_freezing
 combo_a_score = int(round(sum([b_a1, b_a2, b_a3, b_a4]) / 4 * 100))
 combo_a = all([b_a1, b_a2, b_a3, b_a4])
 
-# Bottom Combo C
 low_60 = df["SPX"].tail(61).iloc[:-1].min()
 b_c1 = (df["SPX"].tail(5).min() <= low_60) or (last["SPX"] <= low_60)
 b_c2 = last["VIX"] < (df["VIX"].tail(60).max() * 0.90)
@@ -252,7 +331,7 @@ b_c4 = broke_2d_high_live
 combo_c_score = int(round(sum([b_c1, b_c2, b_c3, b_c4]) / 4 * 100))
 combo_c = all([b_c1, b_c2, b_c3, b_c4])
 
-# Top Combo 1 & 3
+# Legacy Tops
 t1_c1 = (last["SMA200"] < df["SMA200"].iloc[-20]) or (last["SMA50"] < df["SMA50"].iloc[-10])
 recent_5 = df.tail(5)
 tagged_50  = ((recent_5["SPX"] - recent_5["SMA50"]).abs() <= (1.5 * recent_5["ATR14"])).any()
@@ -269,6 +348,23 @@ top_2 = all([t1_c1, t1_c2, t2_c3, t1_c4])
 
 top_3_score = int(round((sum([t1_c1, t1_c2, t1_c3, t1_c4, macro_headwind]) / 5) * 100))
 top_3 = top_1 and macro_headwind
+
+# Modern 5-Layer Live Readings (0–10 Points Each)
+m_top_1 = last["HYG_IEF"] < last["HYG_IEF_20"]
+m_top_2 = last["RSP_SPY"] < last["RSP_SPY_20"]
+m_top_3 = (recent_5["VIX9D_Ratio"] < 0.85).any() or (last["VIX"] <= last["VIX_BB_DN"])
+m_top_4 = last["SPY_VOL_5"] < last["SPY_VOL_20"]
+m_top_5 = last["SMH_SPY"] < last["SMH_SPY_20"]
+mod_top_pts = sum([m_top_1, m_top_2, m_top_3, m_top_4, m_top_5]) * 2.0
+mod_top_trig = (mod_top_pts >= 7.5) and t1_c2 and broke_3d_low_live
+
+m_bot_1 = (last["HYG_IEF"] > last["HYG_IEF_5"]) and (last["HYG_IEF"] > df["HYG_IEF"].tail(20).min() * 1.005)
+m_bot_2 = last["RSP_SPY"] > last["RSP_SPY_5"]
+m_bot_3 = ((df["VIX9D_Ratio"].tail(6) > 1.10).any() and (last["VIX9D_Ratio"] < 1.0)) or b_a2
+m_bot_4 = ((df["SPX"].diff().tail(6) < 0) & (df["SPY_VOL"].tail(6) >= 1.8 * df["SPY_VOL_20"].tail(6))).any()
+m_bot_5 = last["SMH_SPY"] > last["SMH_SPY_5"]
+mod_bot_pts = sum([m_bot_1, m_bot_2, m_bot_3, m_bot_4, m_bot_5]) * 2.0
+mod_bot_trig = (mod_bot_pts >= 7.5) and broke_2d_high_live and (not credit_freezing)
 
 # Gold Secular Bottom Pillars
 gold_p1 = (last["DFII10"] > 2.50) and (last["DFII10"] < last["TIPS_SMA50"])
@@ -299,75 +395,89 @@ t1, t2, t3, t4 = st.tabs([
     "Live Regime Charts"
 ])
 
-# ================= TAB 1: EQUITY TOP & BOTTOM + LIVE ANALOGS =================
+# ================= TAB 1: LEGACY vs MODERN + LIVE ANALOGS =================
 with t1:
-    scores = {
-        "Bottom Combo A (Tactical Swing)": combo_a_score,
-        "Bottom Combo C (Generational)": combo_c_score,
-        "Top Combo 1 (Institutional Ceiling)": top_1_score,
-        "Top Combo 2 (Crash-Bounce Short)": top_2_score,
-        "Top Combo 3 (Macro-Filtered Short)": top_3_score,
-    }
-    closest_name = max(scores, key=scores.get)
-    closest_val = scores[closest_name]
-
-    if combo_c:
-        st.success("🟢 **STANCE: GENERATIONAL BOTTOM TRIGGERED (Combo C)** — Deploy core long tranches.")
+    if combo_c or mod_bot_trig:
+        st.success(f"🟢 **STANCE: BOTTOM TRIGGERED** ({'Modern 10-Pt' if mod_bot_trig else 'Legacy Combo C'}) — 2x ATR Stop: **{last['SPX'] - 2*last['ATR14']:,.1f}**")
     elif combo_a:
-        st.success(f"🟢 **STANCE: TACTICAL SWING BUY TRIGGERED (Combo A)** — 2x ATR Stop: **{last['SPX'] - 2*last['ATR14']:,.1f}** | Target (50-DMA): **{last['SMA50']:,.1f}**")
-    elif top_3:
-        st.error(f"🔴 **STANCE: HIGH-CONVICTION BEAR RALLY TOP (Top Combo 3)** — 2x ATR Stop: **{last['SPX'] + 2*last['ATR14']:,.1f}**")
+        st.success(f"🟢 **STANCE: TACTICAL SWING BUY (Legacy Combo A)** — 2x ATR Stop: **{last['SPX'] - 2*last['ATR14']:,.1f}**")
+    elif top_3 or mod_top_trig:
+        st.error(f"🔴 **STANCE: HIGH-CONVICTION BEAR RALLY TOP** ({'Modern 10-Pt' if mod_top_trig else 'Legacy Top Combo 3'}) — 2x ATR Stop: **{last['SPX'] + 2*last['ATR14']:,.1f}**")
     elif top_1 or top_2:
-        st.warning(f"🟠 **STANCE: BEAR RALLY TOP TRIGGERED ({'Combo 1' if top_1 else 'Combo 2'})** — 2x ATR Stop: **{last['SPX'] + 2*last['ATR14']:,.1f}**")
+        st.warning(f"🟠 **STANCE: BEAR RALLY TOP (Legacy {'Combo 1' if top_1 else 'Combo 2'})** — 2x ATR Stop: **{last['SPX'] + 2*last['ATR14']:,.1f}**")
     else:
-        st.info(f"⚪ **STANCE: NEUTRAL / CHOP (No Active Trigger)** — Closest Setup: **{closest_name} ({closest_val}% Ready)** | Active Macro Filter: **{active_regime}**")
+        st.info(
+            f"⚪ **STANCE: NEUTRAL / CHOP (No Active Trigger)** — "
+            f"Modern Top Score: **{mod_top_pts:.0f}/10** | Modern Bottom Score: **{mod_bot_pts:.0f}/10** | "
+            f"Active Macro Filter: **{active_regime}**"
+        )
 
     def chk(flag, text):
         return f"- {'✅' if flag else '⬜'} {text}"
 
-    col_l, col_r = st.columns(2)
-    with col_l:
-        st.subheader("Bottom-Calling Combos")
-        st.markdown(f"**Combo A: Tactical Swing** — `{combo_a_score}% Ready`")
-        st.progress(combo_a_score / 100)
-        dist_2d_hi = prior_2d_high - last["SPX"]
+    # --- SECTION A: MODERN 10-POINT CONFLUENCE ENGINE ---
+    st.subheader("Modern 10-Point Confluence Engine (100% Automated)")
+    m_col1, m_col2 = st.columns(2)
+    with m_col1:
+        st.markdown(f"**Modern Bottom Score:** `{mod_bot_pts:.0f} / 10` *(Triggers at ≥ 7.5 + 2-Day High Break)*")
+        st.progress(mod_bot_pts / 10.0)
         st.markdown("\n".join([
-            chk(b_a1, f"Breadth Washout (<10%): **{spx_above_50:.1f}%**"),
-            chk(b_a2, f"VIX Cooling / Re-Cross (<1.0 or inside Upper BB): **{last['VIX_Ratio']:.3f}**"),
-            chk(b_a3, f"Close > Prior 2-Day High ({prior_2d_high:,.1f}): **{'Confirmed' if b_a3 else f'Needs +{dist_2d_hi:,.1f} pts'}**"),
-            chk(b_a4, f"No Funding/Repo Freeze Veto: **{'Clear' if b_a4 else 'VETOED'}**"),
+            chk(m_bot_1, f"Credit Leading (`HYG/IEF` > 5D & off 20D low): **{last['HYG_IEF']:.3f}**"),
+            chk(m_bot_2, f"Auto Breadth (`RSP/SPY` > 5-DMA): **{last['RSP_SPY']:.3f}**"),
+            chk(m_bot_3, f"Vol Surface Cooling (`VIX9D/VIX` spike >1.10 → <1.0): **{last['VIX9D_Ratio']:.3f}**"),
+            chk(m_bot_4, f"`SPY` Capitulation Volume Climax (≥1.8x 20D avg in 6d)"),
+            chk(m_bot_5, f"AI Leader Canary (`SMH/SPY` > 5-DMA): **{last['SMH_SPY']:.3f}**"),
         ]))
 
-        st.markdown("---")
-        st.markdown(f"**Combo C: Generational Bottom** — `{combo_c_score}% Ready`")
-        st.progress(combo_c_score / 100)
+    with m_col2:
+        st.markdown(f"**Modern Top Score:** `{mod_top_pts:.0f} / 10` *(Triggers at ≥ 7.5 + MA Tag + 3-Day Low Break)*")
+        st.progress(mod_top_pts / 10.0)
         st.markdown("\n".join([
-            chk(b_c1, f"SPX 60-Day Lower Low in last 5d (below {low_60:,.1f}): **{last['SPX']:,.1f}**"),
-            chk(b_c2, f"VIX Lower High (<90% of 60d max {df['VIX'].tail(60).max():.1f}): **{last['VIX']:.1f}**"),
-            chk(b_c3, f"Dual Divergence (NYLO or RSI Higher Low): **{'Yes' if b_c3 else 'No'}**"),
-            chk(b_c4, f"2-Day High Confirmation Break ({prior_2d_high:,.1f})"),
+            chk(m_top_1, f"Credit Divergence (`HYG/IEF` < 20-DMA): **{last['HYG_IEF']:.3f}**"),
+            chk(m_top_2, f"Narrow Breadth Trap (`RSP/SPY` < 20-DMA): **{last['RSP_SPY']:.3f}**"),
+            chk(m_top_3, f"Short-Term Vol Complacency (`VIX9D/VIX` < 0.85 or VIX ≤ Lower BB): **{last['VIX9D_Ratio']:.3f}**"),
+            chk(m_top_4, f"Low-Volume Drift (`SPY` 5D Vol < 20D Vol)"),
+            chk(m_top_5, f"AI Leader Rolling Over (`SMH/SPY` < 20-DMA): **{last['SMH_SPY']:.3f}**"),
         ]))
 
-    with col_r:
-        st.subheader("Top-Calling Combos (Bear Rallies)")
-        st.markdown(f"**Top Combo 1 & 3: Institutional Ceiling** — `{top_1_score}%` / `{top_3_score}%`")
-        st.progress(top_3_score / 100)
-        st.markdown("\n".join([
-            chk(t1_c1, f"Declining 50/200-DMA Trend: **{'Declining' if t1_c1 else 'Rising'}**"),
-            chk(t1_c2, f"ATR-Band Tag (1.5x ATR of 50D {last['SMA50']:,.0f} or 200D {last['SMA200']:,.0f}) in 5d"),
-            chk(t1_c3, f"14-Day RSI in Bear Ceiling (52–68) in 5d: **{last['RSI14']:.1f}**"),
-            chk(t1_c4, f"Close < Prior 3-Day Low ({prior_3d_low:,.1f})"),
-            chk(macro_headwind, f"Macro Filter Stressing (Combo 3): **{active_regime}**"),
-        ]))
+    # --- SECTION B: LEGACY COMBOS (COLLAPSIBLE OR SIDE-BY-SIDE) ---
+    with st.expander("Legacy Combos (Original Price + VIX + Manual Breadth)", expanded=True):
+        col_l, col_r = st.columns(2)
+        with col_l:
+            st.markdown(f"**Legacy Combo A (Tactical Swing)** — `{combo_a_score}% Ready`")
+            st.progress(combo_a_score / 100)
+            st.markdown("\n".join([
+                chk(b_a1, f"Manual Breadth Washout (<10%): **{spx_above_50:.1f}%**"),
+                chk(b_a2, f"VIX Cooling / Re-Cross: **{last['VIX_Ratio']:.3f}**"),
+                chk(b_a3, f"Close > Prior 2-Day High ({prior_2d_high:,.1f})"),
+                chk(b_a4, f"No Funding Freeze Veto"),
+            ]))
+            st.markdown(f"**Legacy Combo C (Generational Bottom)** — `{combo_c_score}% Ready`")
+            st.progress(combo_c_score / 100)
+            st.markdown("\n".join([
+                chk(b_c1, f"SPX 60-Day Lower Low (below {low_60:,.1f})"),
+                chk(b_c2, f"VIX Lower High (<90% of 60d max)"),
+                chk(b_c3, f"Dual Divergence (NYLO or RSI Higher Low)"),
+                chk(b_c4, f"2-Day High Break ({prior_2d_high:,.1f})"),
+            ]))
 
-        st.markdown("---")
-        st.markdown(f"**Top Combo 2: Crash-Bounce Short** — `{top_2_score}% Ready`")
-        st.progress(top_2_score / 100)
-        st.markdown("\n".join([
-            chk(t1_c1 and t1_c2, "Declining MA + ATR-Band Tag within 5 trading days"),
-            chk(t2_c3, f"VIX Compressed (<Lower BB {last['VIX_BB_DN']:.1f} or >15% below 20D): **{last['VIX']:.1f}**"),
-            chk(t1_c4, f"Close < Prior 3-Day Low ({prior_3d_low:,.1f})"),
-        ]))
+        with col_r:
+            st.markdown(f"**Legacy Top Combo 1 & 3 (Inst. Ceiling)** — `{top_1_score}%` / `{top_3_score}%`")
+            st.progress(top_3_score / 100)
+            st.markdown("\n".join([
+                chk(t1_c1, "Declining 50/200-DMA Trend"),
+                chk(t1_c2, f"ATR-Band Tag (1.5x ATR of 50D/200D) in 5d"),
+                chk(t1_c3, f"14-Day RSI in 52–68 in 5d: **{last['RSI14']:.1f}**"),
+                chk(t1_c4, f"Close < Prior 3-Day Low ({prior_3d_low:,.1f})"),
+                chk(macro_headwind, f"Macro Filter Stressing: **{active_regime}**"),
+            ]))
+            st.markdown(f"**Legacy Top Combo 2 (Crash-Bounce Short)** — `{top_2_score}% Ready`")
+            st.progress(top_2_score / 100)
+            st.markdown("\n".join([
+                chk(t1_c1 and t1_c2, "Declining MA + ATR-Band Tag in 5d"),
+                chk(t2_c3, f"VIX Compressed (<Lower BB {last['VIX_BB_DN']:.1f})"),
+                chk(t1_c4, f"Close < Prior 3-Day Low ({prior_3d_low:,.1f})"),
+            ]))
 
     st.markdown("---")
     r1, r2, r3, r4 = st.columns(4)
@@ -376,9 +486,9 @@ with t1:
     r3.metric("Short Stop (SPX + 2x ATR)", f"{last['SPX'] + 2*last['ATR14']:,.1f}")
     r4.metric("Distance to 200-DMA", f"{(last['SPX']/last['SMA200']-1)*100:+.2f}%", f"200D: {last['SMA200']:,.1f}")
 
-    # --- LIVE INTERACTIVE HISTORICAL ANALOG OVERLAY WITH STRATEGY DOTS ---
+    # --- LIVE INTERACTIVE HISTORICAL ANALOG OVERLAY (LEGACY vs MODERN DOTS) ---
     st.markdown("---")
-    st.subheader("Live Bear-Market Analog Overlay & Refined Signal Dots")
+    st.subheader("Live Bear-Market Analog Overlay: Legacy vs. Modern Signal Dots")
 
     recent_peak_date = df["SPX"].tail(180).idxmax().date()
     a_col1, a_col2, a_col3 = st.columns([1.1, 1.1, 2.8])
@@ -390,19 +500,21 @@ with t1:
         selected_analogs = st.multiselect(
             "Compare Against Historical Crises",
             ["1929–1932 Crash", "2000–2002 Dot-Com", "2007–2009 GFC", "2022 Rate Shock"],
-            default=["2000–2002 Dot-Com", "2007–2009 GFC", "2022 Rate Shock"]
+            default=["2007–2009 GFC", "2022 Rate Shock"]
         )
 
     signal_meta = {
-        "Top_Combo_1": ("Top Combo 1 (Inst. Ceiling)", "#ef4444", "triangle-down", 10),
-        "Top_Combo_2": ("Top Combo 2 (Crash-Bounce)",  "#f97316", "triangle-down", 9),
-        "Bot_Combo_A": ("Bottom Combo A (Washout+VIX)", "#22c55e", "triangle-up",   10),
-        "Bot_Combo_C": ("Bottom Combo C (Dual Div)",    "#e879f9", "diamond",       10),
+        "Mod_Top_10pt": ("★ Modern 10-Pt Top (New)",        "#facc15", "star",          13),
+        "Mod_Bot_10pt": ("★ Modern 10-Pt Bottom (New)",     "#22d3ee", "star",          13),
+        "Top_Combo_1":  ("Legacy Top Combo 1 (Ceiling)",    "#ef4444", "triangle-down", 9),
+        "Top_Combo_2":  ("Legacy Top Combo 2 (Crash-Bnc)",  "#f97316", "triangle-down", 9),
+        "Bot_Combo_A":  ("Legacy Bottom A (Washout+VIX)",   "#22c55e", "triangle-up",   9),
+        "Bot_Combo_C":  ("Legacy Bottom C (Dual Div)",      "#e879f9", "diamond",       9),
     }
     selected_signals = st.multiselect(
-        "Plot Fired Strategy Signals on Curves",
+        "Plot & Compare Strategy Signals on Curves",
         list(signal_meta.keys()),
-        default=["Top_Combo_1", "Bot_Combo_A", "Bot_Combo_C"],
+        default=["Mod_Top_10pt", "Mod_Bot_10pt", "Top_Combo_1", "Bot_Combo_A"],
         format_func=lambda k: signal_meta[k][0]
     )
 
@@ -480,13 +592,13 @@ with t1:
             label, col, sym, sz = signal_meta[k]
             fig_analog.add_trace(go.Scatter(
                 x=sig_buckets[k]["x"], y=sig_buckets[k]["y"], mode="markers", name=label,
-                marker=dict(color=col, symbol=sym, size=sz, line=dict(color="white", width=1)),
+                marker=dict(color=col, symbol=sym, size=sz, line=dict(color="black", width=1)),
                 hovertext=sig_buckets[k]["text"], hoverinfo="text"
             ))
 
     fig_analog.add_hline(y=100, line_dash="dot", line_color="gray")
     fig_analog.update_layout(
-        height=480, template="plotly_dark",
+        height=500, template="plotly_dark",
         xaxis_title="Trading Days Since Cycle Peak (Day 0 = Peak)",
         yaxis_title="Rebased S&P 500 (Peak = 100)",
         margin=dict(l=20, r=20, t=25, b=20),
@@ -494,14 +606,10 @@ with t1:
     )
     st.plotly_chart(fig_analog, use_container_width=True, theme=None)
 
-    if match_rows:
-        st.markdown("#### Analog Path Comparison")
-        st.dataframe(pd.DataFrame(match_rows), use_container_width=True, hide_index=True)
-
-    # --- LIVE BACKTEST SCORECARD FOR SELECTED CRISES ---
+    # --- HEAD-TO-HEAD BACKTEST SCORECARD ---
     bt_rows = []
     for k in selected_signals:
-        is_top = k.startswith("Top_")
+        is_top = "Top" in k
         rets = []
         for name in selected_analogs:
             p_date, _ = analog_peaks[name]
@@ -513,14 +621,19 @@ with t1:
             wins = (arr <= -3.0).sum() if is_top else (arr >= 3.0).sum()
             bt_rows.append({
                 "Strategy": signal_meta[k][0],
+                "Tier": "Modern (New)" if k.startswith("Mod_") else "Legacy (Old)",
                 "Direction": "Short (Top)" if is_top else "Long (Bottom)",
                 "Signals Fired": len(arr),
                 "20d Win Rate (≥3% Move)": f"{wins / len(arr) * 100:.0f}%",
                 "Avg 20d Forward SPX": f"{arr.mean():+.1f}%"
             })
     if bt_rows:
-        st.markdown("#### Live Backtest Stats (Across Selected Crises)")
+        st.markdown("#### Head-to-Head Backtest Scorecard (Modern vs. Legacy Across Selected Crises)")
         st.dataframe(pd.DataFrame(bt_rows), use_container_width=True, hide_index=True)
+
+    if match_rows:
+        st.markdown("#### Analog Path Comparison")
+        st.dataframe(pd.DataFrame(match_rows), use_container_width=True, hide_index=True)
 
 # ================= TAB 2: SAME-DAY PEAK VIX (>48) =================
 with t2:
