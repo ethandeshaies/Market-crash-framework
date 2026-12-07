@@ -217,7 +217,7 @@ def load_live_data():
     tickers = [
         "^GSPC", "^VIX", "^VIX3M", "^VIX9D", "^VVIX", "^MOVE",
         "DX-Y.NYB", "GC=F", "SI=F", "GDX", "GLD", "HYG", "TLT",
-        "SPY", "RSP", "SMH", "IWM", "XLY", "XLP", "XLI", "XLU", "IVE", "IVW"
+        "SPY", "SMH", "IVE", "IVW"
     ]
     raw = yf.download(tickers, period="2y", auto_adjust=False, progress=False)
     close_df = raw["Close"] if "Close" in raw else raw
@@ -228,8 +228,8 @@ def load_live_data():
         "^GSPC": "SPX", "^VIX": "VIX", "^VIX3M": "VIX3M", "^VIX9D": "VIX9D",
         "^VVIX": "VVIX", "^MOVE": "MOVE", "DX-Y.NYB": "DXY",
         "GC=F": "GOLD", "SI=F": "SILVER", "GDX": "GDX", "GLD": "GLD",
-        "HYG": "HYG", "TLT": "TLT", "SPY": "SPY", "RSP": "RSP", "SMH": "SMH", "IWM": "IWM",
-        "XLY": "XLY", "XLP": "XLP", "XLI": "XLI", "XLU": "XLU", "IVE": "IVE", "IVW": "IVW"
+        "HYG": "HYG", "TLT": "TLT", "SPY": "SPY", "SMH": "SMH",
+        "IVE": "IVE", "IVW": "IVW"
     }
     for k, v in col_map.items():
         df[v] = extract_series(close_df, k).reindex(df.index) if k in close_df.columns else np.nan
@@ -256,6 +256,8 @@ def load_live_data():
         ("DGS2", "DGS2"),
         ("DFF", "DFF"),
         ("WALCL", "WALCL"),
+        ("WTREGEN", "TGA"),
+        ("RRPONTSYD", "RRP"),
     ]:
         try:
             s = load_fred_csv(sid)[sid]
@@ -264,6 +266,10 @@ def load_live_data():
             df[col] = np.nan
 
     df = df.ffill().dropna(subset=["SPX", "VIX"])
+
+    # Net Fed Liquidity ($B): WALCL (M) - TGA (M) - RRP (B)
+    df["Net_Liq_B"] = (df["WALCL"] / 1000.0) - (df["TGA"] / 1000.0) - df["RRP"].fillna(0.0)
+    df["Liq_4w_B"]  = df["Net_Liq_B"].diff(20)
 
     # Price, MAs, ATR, Oscillators, CTA Proxy
     df["SMA5"]   = df["SPX"].rolling(5).mean()
@@ -296,7 +302,6 @@ def load_live_data():
     df["VIX_SMA20"]   = df["VIX"].rolling(20).mean()
     df["VIX_STD20"]   = df["VIX"].rolling(20).std()
     df["VIX_BB_UP"]   = df["VIX_SMA20"] + 2 * df["VIX_STD20"]
-    df["VIX_BB_DN"]   = df["VIX_SMA20"] - 2 * df["VIX_STD20"]
     df["TLT_CHG"]     = df["TLT"].pct_change() * 100.0
     df["HYG_CHG"]     = df["HYG"].pct_change() * 100.0
     df["GOLD_CHG"]    = df["GOLD"].pct_change() * 100.0
@@ -304,17 +309,10 @@ def load_live_data():
     df["TIPS_CHG_BP"] = df["DFII10"].diff() * 100.0
 
     # Internals & Factor Ratios
-    df["RSP_SPY"]    = df["RSP"] / df["SPY"]
-    df["RSP_SPY_20"] = df["RSP_SPY"].rolling(20).mean()
-    df["XLY_XLP"]    = df["XLY"] / df["XLP"]
-    df["XLY_XLP_20"] = df["XLY_XLP"].rolling(20).mean()
-    df["IWM_SPY"]    = df["IWM"] / df["SPY"]
-    df["IWM_SPY_20"] = df["IWM_SPY"].rolling(20).mean()
     df["SMH_SPY"]    = df["SMH"] / df["SPY"]
     df["SMH_SPY_20"] = df["SMH_SPY"].rolling(20).mean()
     df["IVE_IVW"]    = df["IVE"] / df["IVW"]
     df["IVE_IVW_20"] = df["IVE_IVW"].rolling(20).mean()
-    df["SPY_VOL_5"]  = df["SPY_VOL"].rolling(5).mean()
     df["SPY_VOL_20"] = df["SPY_VOL"].rolling(20).mean()
 
     # Macro & Gold
@@ -374,7 +372,7 @@ def load_intraday_tape():
 def load_historical_signals():
     raw_spx = yf.download("^GSPC", start="1929-01-01", auto_adjust=False, progress=False)
     raw_mod = yf.download(
-        ["^VIX", "^VIX3M", "^VIX9D", "DX-Y.NYB", "SPY", "RSP", "SMH", "XLY", "XLP"],
+        ["^VIX", "^VIX3M", "DX-Y.NYB", "SPY"],
         start="1990-01-01", auto_adjust=False, progress=False
     )
     bdf = load_synthetic_breadth()
@@ -391,18 +389,14 @@ def load_historical_signals():
     h["SPX_overnight"] = (h["SPX_O"] / h["SPX"].shift(1) - 1.0) * 100.0
     h["SPX_intraday"]  = (h["SPX"] / h["SPX_O"].replace(0, np.nan) - 1.0) * 100.0
 
-    # Monthly OpEx Week Flag (Safe against Index .between() error)
+    # Monthly OpEx Week Flag
     is_opex_fri = (h.index.weekday == 4) & (h.index.day >= 15) & (h.index.day <= 21)
     opex_weeks = set(zip(h.index[is_opex_fri].isocalendar().year, h.index[is_opex_fri].isocalendar().week))
     iso = h.index.isocalendar()
     h["Is_OpEx_Week"] = [(y, w) in opex_weeks for y, w in zip(iso.year, iso.week)]
 
     mod_close = raw_mod["Close"] if "Close" in raw_mod else raw_mod
-    for tk, col in [
-        ("^VIX", "VIX"), ("^VIX3M", "VIX3M"), ("^VIX9D", "VIX9D"),
-        ("DX-Y.NYB", "DXY"), ("SPY", "SPY"), ("RSP", "RSP"),
-        ("SMH", "SMH"), ("XLY", "XLY"), ("XLP", "XLP")
-    ]:
+    for tk, col in [("^VIX", "VIX"), ("^VIX3M", "VIX3M"), ("DX-Y.NYB", "DXY"), ("SPY", "SPY")]:
         h[col] = extract_series(mod_close, tk).reindex(h.index) if tk in mod_close.columns else np.nan
 
     if "High" in raw_mod and "^VIX" in raw_mod["High"].columns:
@@ -415,10 +409,16 @@ def load_historical_signals():
     else:
         h["SPY_VOL"] = np.nan
 
-    for sid, col in [("BAMLH0A0HYM2", "HY_OAS"), ("DGS2", "DGS2")]:
+    for sid, col in [
+        ("BAMLH0A0HYM2", "HY_OAS"),
+        ("DGS2", "DGS2"),
+        ("WALCL", "WALCL"),
+        ("WTREGEN", "TGA"),
+        ("RRPONTSYD", "RRP"),
+    ]:
         try:
             s = load_fred_csv(sid)[sid]
-            h[col] = align_ffill(s, h.index, limit=5)
+            h[col] = align_ffill(s, h.index, limit=15)
         except Exception:
             h[col] = np.nan
 
@@ -428,6 +428,10 @@ def load_historical_signals():
     else:
         for c in ["Pct_Above_20D", "Pct_Above_50D", "Pct_New_52W_Low", "Up_Vol_Pct"]:
             h[c] = np.nan
+
+    # Net Fed Liquidity ($B)
+    h["Net_Liq_B"] = (h["WALCL"] / 1000.0) - (h["TGA"] / 1000.0) - h["RRP"].fillna(0.0)
+    h["Liq_4w_B"]  = h["Net_Liq_B"].diff(20)
 
     # Base Technicals, Oscillators & CTA Proxy
     h["SMA5"]   = h["SPX"].rolling(5).mean()
@@ -450,27 +454,17 @@ def load_historical_signals():
     h["MACD"], h["MACD_SIG"], h["MACD_H"] = calc_macd(h["SPX"])
     h["CTA_Z"] = calc_cta_zscore(h["SPX"])
 
-    # Vol, Credit, Breadth & Factor MAs
+    # Vol, Credit & Volume MAs
     h["VIX_Ratio"]   = h["VIX"] / h["VIX3M"]
-    h["VIX9D_Ratio"] = h["VIX9D"] / h["VIX"]
     h["VIX_CHG"]     = h["VIX"].diff()
     h["VIX_WICK"]    = (h["VIX"] / h["VIX_H"].replace(0, np.nan) - 1.0) * 100.0
     h["VIX_SMA5"]    = h["VIX"].rolling(5).mean()
     h["VIX_SMA20"]   = h["VIX"].rolling(20).mean()
     h["VIX_STD20"]   = h["VIX"].rolling(20).std()
     h["VIX_BB_UP"]   = h["VIX_SMA20"] + 2 * h["VIX_STD20"]
-    h["VIX_BB_DN"]   = h["VIX_SMA20"] - 2 * h["VIX_STD20"]
-
     h["HY_SMA20"]    = h["HY_OAS"].rolling(20).mean()
     h["DXY_SMA20"]   = h["DXY"].rolling(20).mean()
     h["DGS2_SMA20"]  = h["DGS2"].rolling(20).mean()
-    h["RSP_SPY"]     = h["RSP"] / h["SPY"]
-    h["RSP_SPY_20"]  = h["RSP_SPY"].rolling(20).mean()
-    h["SMH_SPY"]     = h["SMH"] / h["SPY"]
-    h["SMH_SPY_20"]  = h["SMH_SPY"].rolling(20).mean()
-    h["XLY_XLP"]     = h["XLY"] / h["XLP"]
-    h["XLY_XLP_20"]  = h["XLY_XLP"].rolling(20).mean()
-    h["SPY_VOL_5"]   = h["SPY_VOL"].rolling(5).mean()
     h["SPY_VOL_20"]  = h["SPY_VOL"].rolling(20).mean()
 
     # Shared Structural Helpers
@@ -484,51 +478,27 @@ def load_historical_signals():
     near_top_guard = (pos_15d >= 0.48) & (h["SPX"] >= h["SPX_H"].rolling(5).max() * 0.97) & (h["RSI14"] >= 45.0) & (h["RSI2"] >= 15.0)
 
     broke_2d_low   = h["SPX"] < h["SPX_L"].rolling(2).min().shift(1)
-    broke_3d_low   = h["SPX"] < h["SPX_L"].rolling(3).min().shift(1)
+    broke_5d_low   = h["SPX"] < h["SPX"].shift(1).rolling(5).min()
     vix_up         = h["VIX"].isna() | (h["VIX"] > h["VIX"].shift(1))
 
-    # ENGINE 1A: TIER-1 200-DMA KISS-AND-REJECT
+    # ENGINE 1A: TIER-1 200-DMA KISS-AND-REJECT + ANTI-QE VETO (21d, PF 1.99)
     below_200_10d = (h["SPX"] < h["SMA200"]).shift(1).rolling(15).sum() >= 10
     ma200_weak    = (h["SMA200"] <= h["SMA200"].shift(20) * 1.005) | (h["SMA50"] < h["SMA200"])
     kiss_200_3d   = ((h["SPX_H"] >= h["SMA200"] * 0.985) & (h["SPX_H"] <= h["SMA200"] * 1.020)).rolling(3).max() > 0
     reject_200    = (h["SPX"] < h["SMA200"]) & (h["SPX"] < h["SPX"].shift(1)) & (broke_2d_low | (h["SPX"] < h["SMA5"]))
-    h["Sig_Top_200D"] = debounce(below_200_10d & ma200_weak & true_rally & kiss_200_3d & reject_200 & near_top_guard & vix_up, 15)
-
-    # ENGINE 1B: MACRO CONFLUENCE RALLY TOP
-    bear_regime   = (h["SPX"] < h["SMA200"]) | (h["SMA50"] < h["SMA200"])
-    ma_declining  = (h["SMA200"] < h["SMA200"].shift(20)) | (h["SMA50"] < h["SMA50"].shift(10))
-    tag_50_200    = (
-        ((h["SPX_H"] - h["SMA50"]).abs() <= 1.5 * h["ATR14"]) |
-        ((h["SPX_H"] - h["SMA200"]).abs() <= 1.5 * h["ATR14"])
-    ).rolling(3).max() > 0
-
-    f_cred  = h["HY_OAS"] > h["HY_SMA20"]
-    f_br    = (h["RSP_SPY"] < h["RSP_SPY_20"]) | (h["XLY_XLP"] < h["XLY_XLP_20"])
-    f_smh   = h["SMH_SPY"] < h["SMH_SPY_20"]
-    f_vol   = h["SPY_VOL_5"] < h["SPY_VOL_20"]
-    vix_crush_retest = (h["VIX"] / h["VIX"].rolling(10).max()) <= 0.68
-    f_vix   = ((h["VIX"] <= h["VIX_BB_DN"]) | (h["VIX"] < h["VIX_SMA20"] * 0.85) | (h["VIX9D_Ratio"] < 0.85) | vix_crush_retest).rolling(4).max() > 0
-
-    def calc_10pt(pairs):
-        num = pd.Series(0.0, index=h.index)
-        den = pd.Series(0.0, index=h.index)
-        for cond, avail, wt in pairs:
-            num += cond.fillna(False).astype(float) * wt
-            den += avail.astype(float) * wt
-        return np.where(den >= 4.0, (num / den) * 10.0, np.nan)
-
-    h["Top_Conf_Score"] = calc_10pt([
-        (f_cred, h["HY_OAS"].notna(), 2.0),
-        (f_br,   h["RSP_SPY"].notna() | h["XLY_XLP"].notna(), 2.0),
-        (f_smh,  h["SMH_SPY"].notna(), 2.0),
-        (f_vol,  h["SPY_VOL_20"].notna(), 2.0),
-        (f_vix,  h["VIX"].notna(), 2.0),
-    ])
-    h["Sig_Top_Confluence"] = debounce(
-        bear_regime & ma_declining & tag_50_200 & true_rally & near_top_guard &
-        (h["Top_Conf_Score"] >= 7.5) & (broke_3d_low | (broke_2d_low & (h["VIX"] > h["VIX_SMA5"]))) & vix_up,
-        12
+    anti_qe_ok    = h["Liq_4w_B"].isna() | (h["Liq_4w_B"] < 75.0)
+    h["Sig_Top_200D"] = debounce(
+        below_200_10d & ma200_weak & true_rally & kiss_200_3d & reject_200 & near_top_guard & vix_up & anti_qe_ok,
+        15
     )
+
+    # ENGINE 1B: TIER-2 NET FED LIQUIDITY DRAIN TOP (10d, PF 2.67)
+    in_bear_h    = h["SPX"] < h["SMA200"]
+    bounce_20d_h = (h["SPX"] / h["SPX"].rolling(20).min() - 1.0) * 100.0
+    bounced_10_h = (bounce_20d_h >= 3.0).rolling(10).max().fillna(0).astype(bool)
+    f_liq_h      = h["Liq_4w_B"] <= -75.0
+    arm_liq_h    = (bounced_10_h & f_liq_h).rolling(5).max().fillna(0).astype(bool)
+    h["Sig_Top_LiqDrain"] = debounce(in_bear_h & arm_liq_h & broke_5d_low, 10)
 
     # ENGINE 2: FLOW & VOL TACTICAL BOUNCE
     dd_252      = h["SPX"] / h["SPX"].rolling(252, min_periods=20).max() - 1.0
@@ -544,7 +514,7 @@ def load_historical_signals():
     )
     h["Sig_Flow_Bounce"] = debounce(deep_stress & rsi2_ext & atr_stretch & flow_vol_ok, 10)
 
-    # ENGINE 2B: 2-TIER VIX MICROSTRUCTURE EXHAUSTION BOTTOMS (HYBRID PEAK FADE)
+    # ENGINE 2B: 2-TIER VIX MICROSTRUCTURE EXHAUSTION BOTTOMS (21d, T1 PF 5.82 / T2 PF 2.94)
     arm_vix_t1 = (h["VIX_Ratio"] >= 1.05) & (h["VRP"] >= 10.0)
     raw_vix_t1 = (arm_vix_t1 & (h["VIX_WICK"] <= -5.0)) | (
         arm_vix_t1.rolling(5).max().fillna(0).astype(bool) & (h["VIX_CHG"] < 0)
@@ -677,6 +647,10 @@ def render_dashboard():
     shock_profile = "Credit / Bank Shock" if (is_credit_shock_live or ive_pct < -1.5) else "Rate / Valuation Unwind"
 
     # --- LIVE ENGINE EVALUATIONS ---
+    liq_4w_val  = float(last["Liq_4w_B"]) if pd.notna(last["Liq_4w_B"]) else np.nan
+    anti_qe_l   = bool(pd.isna(liq_4w_val) or (liq_4w_val < 75.0))
+    liq_drain_l = bool(pd.notna(liq_4w_val) and (liq_4w_val <= -75.0))
+
     prior_tr    = df["SPX_L"].iloc[-18:-3].min()
     recent_pk   = max(df["SPX_H"].tail(3).max(), last["SPX_H"])
     true_ral_l  = (recent_pk / prior_tr - 1.0) >= 0.035
@@ -685,29 +659,22 @@ def render_dashboard():
     pos_15d_l   = (last["SPX"] - rng15_lo) / (rng15_hi - rng15_lo) if rng15_hi > rng15_lo else 0.5
     near_top_l  = (pos_15d_l >= 0.48) and (last["SPX"] >= df["SPX_H"].tail(5).max() * 0.97) and (last["RSI14"] >= 45.0) and (last["RSI2"] >= 15.0)
     broke_2d_l  = last["SPX"] < df["SPX_L"].iloc[-3:-1].min()
-    broke_3d_l  = last["SPX"] < df["SPX_L"].iloc[-4:-1].min()
+    broke_5d_l  = last["SPX"] < df["SPX"].iloc[-6:-1].min()
     vix_up_l    = last["VIX"] > prev["VIX"]
 
-    # Engine 1A: 200-DMA Kiss & Reject
+    # Engine 1A: 200-DMA Kiss & Reject + Anti-QE Veto
     blw_200_10   = int((df["SPX"].iloc[-16:-1] < df["SMA200"].iloc[-16:-1]).sum()) >= 10
     ma200_wk     = (last["SMA200"] <= df["SMA200"].iloc[-21] * 1.005) or (last["SMA50"] < last["SMA200"])
     kiss_200_l   = bool(((df["SPX_H"].tail(3) >= df["SMA200"].tail(3) * 0.985) & (df["SPX_H"].tail(3) <= df["SMA200"].tail(3) * 1.020)).any())
     rej_200_l    = (last["SPX"] < last["SMA200"]) and (last["SPX"] < prev["SPX"]) and (broke_2d_l or last["SPX"] < last["SMA5"])
-    top_200_trig = bool(blw_200_10 and ma200_wk and true_ral_l and kiss_200_l and rej_200_l and near_top_l and vix_up_l)
+    top_200_trig = bool(blw_200_10 and ma200_wk and true_ral_l and kiss_200_l and rej_200_l and near_top_l and vix_up_l and anti_qe_l)
 
-    # Engine 1B: Macro Confluence Top
-    bear_l       = (last["SPX"] < last["SMA200"]) or (last["SMA50"] < last["SMA200"])
-    ma_decl_l    = (last["SMA200"] < df["SMA200"].iloc[-21]) or (last["SMA50"] < df["SMA50"].iloc[-11])
-    tag_50_200_l = bool((((df["SPX_H"].tail(3) - df["SMA50"].tail(3)).abs() <= 1.5 * df["ATR14"].tail(3)) |
-                         ((df["SPX_H"].tail(3) - df["SMA200"].tail(3)).abs() <= 1.5 * df["ATR14"].tail(3))).any())
-    fc1 = credit_stress
-    fc2 = bool((last["RSP_SPY"] < last["RSP_SPY_20"]) or (last["XLY_XLP"] < last["XLY_XLP_20"]))
-    fc3 = bool(last["SMH_SPY"] < last["SMH_SPY_20"])
-    fc4 = bool(last["SPY_VOL_5"] < last["SPY_VOL_20"])
-    vix_cr_l = (last["VIX"] / df["VIX"].tail(10).max()) <= 0.68
-    fc5 = bool(((df["VIX"].tail(4) <= df["VIX_BB_DN"].tail(4)) | (df["VIX"].tail(4) < df["VIX_SMA20"].tail(4) * 0.85) | (df["VIX9D_Ratio"].tail(4) < 0.85)).any()) or vix_cr_l
-    top_conf_pts  = sum([fc1, fc2, fc3, fc4, fc5]) * 2.0
-    top_conf_trig = bool(bear_l and ma_decl_l and tag_50_200_l and true_ral_l and near_top_l and (top_conf_pts >= 7.5) and (broke_3d_l or (broke_2d_l and last["VIX"] > last["VIX_SMA5"])) and vix_up_l)
+    # Engine 1B: Net Fed Liquidity Drain Top (10d Short)
+    in_bear_l    = bool(last["SPX"] < last["SMA200"])
+    bounce_20_s  = (df["SPX"] / df["SPX"].rolling(20).min() - 1.0) * 100.0
+    bounced_10_l = bool((bounce_20_s.tail(10) >= 3.0).any())
+    arm_liq_l    = bool(((bounce_20_s.rolling(10).max() >= 3.0) & (df["Liq_4w_B"] <= -75.0)).tail(5).any())
+    top_liq_trig = bool(in_bear_l and arm_liq_l and broke_5d_l)
 
     # Engine 2: Flow & Vol Bounce
     dd_peak_l     = (last["SPX"] / df["SPX"].tail(252).max() - 1.0) * 100.0
@@ -718,7 +685,7 @@ def render_dashboard():
     flow_ok_l     = bool((cta_z_val <= -1.75) or (last["VIX"] > last["VIX_BB_UP"]) or (last["VIX"] >= 35.0) or (last["SPY_VOL"] >= 1.5 * last["SPY_VOL_20"]))
     flow_bnc_trig = bool(stress_l and rsi2_ext_l and atr_str_l and flow_ok_l)
 
-    # Engine 2B: 2-Tier VIX Microstructure Exhaustion Bottoms (Hybrid Peak Fade)
+    # Engine 2B: 2-Tier VIX Microstructure Exhaustion Bottoms
     vrp_val      = float(last["VRP"]) if pd.notna(last["VRP"]) else np.nan
     vix_wick_val = float(last["VIX_WICK"]) if pd.notna(last["VIX_WICK"]) else 0.0
     vix_red_l    = bool(last["VIX"] < prev["VIX"])
@@ -842,6 +809,7 @@ def render_dashboard():
     pct50_str = f"{pct50_val:.0f}%" if pd.notna(pct50_val) else "N/A"
     pct20_str = f"20D: {pct20_val:.0f}%" if pd.notna(pct20_val) else ""
     cta_lbl = "Crowded Short" if cta_z_val <= -1.75 else ("Crowded Long" if cta_z_val >= 1.75 else "Neutral")
+    liq_str = f"{liq_4w_val:+,.0f}B" if pd.notna(liq_4w_val) else "N/A"
 
     c1, c2, c3, c4, c5, c6 = st.columns(6)
     c1.metric("S&P 500", f"{last['SPX']:,.2f}", f"{(last['SPX']/prev['SPX']-1)*100:+.2f}%")
@@ -860,13 +828,13 @@ def render_dashboard():
     ])
 
     sig_styles = [
-        ("Sig_Top_200D",       "🔴 200-DMA Rejection",        "#ef4444", "triangle-down", 14),
-        ("Sig_Top_Confluence", "🟠 Macro Confluence Top",     "#f97316", "triangle-down", 12),
-        ("Sig_VIX_Bottom_T1",  "💎 VIX Exhaustion T1 (Rare)", "#10b981", "triangle-up",   14),
-        ("Sig_VIX_Bottom_T2",  "⚡ VIX Exhaustion T2 (Freq)", "#34d399", "triangle-up",   10),
-        ("Sig_Flow_Bounce",    "🟡 Flow & Vol Bounce (5D)",   "#facc15", "circle",        10),
-        ("Sig_Breadth_Thrust", "🔵 Breadth & Vol Thrust",     "#38bdf8", "star",          13),
-        ("Sig_Gen_Bottom",     "🟢 Generational Bottom",      "#22c55e", "diamond",       14),
+        ("Sig_Top_200D",       "🔴 200-DMA Reject (+Anti-QE)", "#ef4444", "triangle-down", 14),
+        ("Sig_Top_LiqDrain",   "🟠 Fed Liquidity Drain (10d)", "#f97316", "triangle-down", 12),
+        ("Sig_VIX_Bottom_T1",  "💎 VIX Exhaustion T1 (Rare)",  "#10b981", "triangle-up",   14),
+        ("Sig_VIX_Bottom_T2",  "⚡ VIX Exhaustion T2 (Freq)",  "#34d399", "triangle-up",   10),
+        ("Sig_Flow_Bounce",    "🟡 Flow & Vol Bounce (5D)",    "#facc15", "circle",        10),
+        ("Sig_Breadth_Thrust", "🔵 Breadth & Vol Thrust",      "#38bdf8", "star",          13),
+        ("Sig_Gen_Bottom",     "🟢 Generational Bottom",       "#22c55e", "diamond",       14),
     ]
     sig_label_map = {x[0]: x[1] for x in sig_styles}
 
@@ -881,34 +849,34 @@ def render_dashboard():
         if gen_bot_trig:
             st.success(f"🟢 **GENERATIONAL BOTTOM ACTIVE** — Shock-matched filter peaked & internal divergence confirmed. 2x ATR Stop: **{last['SPX'] - 2*last['ATR14']:,.1f}**")
         elif vix_t1_trig:
-            st.success(f"💎 **VIX EXHAUSTION TIER 1 ACTIVE ({bear_tag})** — Ratio ≥ 1.05, VRP ≥ 10, Rollover/Wick confirmed (21d historical edge: 86–92% win). 2x ATR Stop: **{last['SPX'] - 2*last['ATR14']:,.1f}**")
+            st.success(f"💎 **VIX EXHAUSTION TIER 1 ACTIVE ({bear_tag})** — Ratio ≥ 1.05, VRP ≥ 10, Rollover/Wick confirmed (21d historical edge: 85.7% win, 5.82 PF). 2x ATR Stop: **{last['SPX'] - 2*last['ATR14']:,.1f}**")
         elif breadth_trig:
             combo_tag = "Combo A" if combo_a_l else "Combo B"
             st.success(f"🔵 **BREADTH / VOLUME THRUST ACTIVE** — Multi-week rally confirmation ({combo_tag}). 2x ATR Stop: **{last['SPX'] - 2*last['ATR14']:,.1f}**")
         elif top_200_trig:
-            st.error(f"🔴 **200-DMA CEILING REJECTION ACTIVE** — Rejected from underside of 200-DMA ({last['SMA200']:,.1f}) on rising VIX. 2x ATR Stop: **{last['SPX'] + 2*last['ATR14']:,.1f}**")
-        elif top_conf_trig:
-            st.error(f"🟠 **MACRO CONFLUENCE TOP ACTIVE ({top_conf_pts:.0f}/10)** — Resistance breakdown with internals diverging. 2x ATR Stop: **{last['SPX'] + 2*last['ATR14']:,.1f}**")
+            st.error(f"🔴 **200-DMA REJECTION ACTIVE (+Anti-QE)** — Rejected from underside of 200-DMA ({last['SMA200']:,.1f}) with Net Liq 4w Δ {liq_str} (21d: 66.7% win, 1.99 PF). 2x ATR Stop: **{last['SPX'] + 2*last['ATR14']:,.1f}**")
+        elif top_liq_trig:
+            st.error(f"🟠 **FED LIQUIDITY DRAIN TOP ACTIVE (10d Short)** — Net Fed Liq 4w Δ {liq_str} (≤ -$75B) + 5d low break under 200-DMA (10d: 68.8% win, 2.67 PF). 2x ATR Stop: **{last['SPX'] + 2*last['ATR14']:,.1f}**")
         elif vix_t2_trig:
-            st.info(f"⚡ **VIX EXHAUSTION TIER 2 ACTIVE ({bear_tag})** — Tactical exhaustion (Ratio ≥ 1.01, VRP ≥ 6, Rollover/Wick). 2x ATR Stop: **{last['SPX'] - 2*last['ATR14']:,.1f}**")
+            st.info(f"⚡ **VIX EXHAUSTION TIER 2 ACTIVE ({bear_tag})** — Tactical exhaustion (Ratio ≥ 1.01, VRP ≥ 6, Rollover/Wick; 21d: 77.8% win, 2.94 PF). 2x ATR Stop: **{last['SPX'] - 2*last['ATR14']:,.1f}**")
         elif flow_bnc_trig:
             st.warning(f"🟡 **FLOW & VOL BOUNCE ACTIVE (Target: 5-DMA {last['SMA5']:,.1f})** — CTA {cta_z_val:+.2f}σ & `RSI(2)` {last['RSI2']:.1f}.")
         else:
             st.info(
                 f"⚪ **NEUTRAL — NO ACTIVE SIGNAL** | "
-                f"Confluence Top: **{top_conf_pts:.0f}/10** | "
+                f"Net Fed Liq (4w Δ): **{liq_str}** | "
                 f"VRP: **{vrp_val:+.1f}** | "
                 f"CTA: **{cta_z_val:+.2f}σ** | "
                 f"S&P 100 > 50D: **{pct50_str}** | "
                 f"Master Bottom Filter ({master_filter_name}): **{master_filter_state}**"
             )
 
-        xly_d = (last["XLY_XLP"] / last["XLY_XLP_20"] - 1.0) * 100.0 if pd.notna(last["XLY_XLP_20"]) else 0.0
         smh_d = (last["SMH_SPY"] / last["SMH_SPY_20"] - 1.0) * 100.0 if pd.notna(last["SMH_SPY_20"]) else 0.0
+        liq_badge = "🔴 Drain (≤ -$75B)" if liq_drain_l else ("🟢 QE Flood (≥ +$75B)" if not anti_qe_l else "Neutral")
         p1, p2, p3, p4, p5, p6 = st.columns(6)
-        p1.metric("Up Volume %", f"{upvol_val:.0f}%" if pd.notna(upvol_val) else "N/A", "Thrust ≥88% / Wash ≤10%")
-        p2.metric("New 52W Lows", f"{low52_val:.0f}%" if pd.notna(low52_val) else "N/A", "S&P 100 Constituents")
-        p3.metric("Defensives (XLY/XLP)", "🔴 Def Leading" if xly_d < 0 else "🟢 Off Leading", f"{xly_d:+.1f}% vs 20D")
+        p1.metric("Net Fed Liq (4w Δ)", liq_str, liq_badge)
+        p2.metric("Up Volume %", f"{upvol_val:.0f}%" if pd.notna(upvol_val) else "N/A", "Thrust ≥88% / Wash ≤10%")
+        p3.metric("New 52W Lows", f"{low52_val:.0f}%" if pd.notna(low52_val) else "N/A", "S&P 100 Constituents")
         p4.metric("Semis (SMH/SPY)", "🔴 Weak" if smh_d < 0 else "🟢 Strong", f"{smh_d:+.1f}% vs 20D")
         p5.metric("2x ATR Stops (L / S)", f"{last['SPX'] - 2*last['ATR14']:,.0f}", f"Short: {last['SPX'] + 2*last['ATR14']:,.0f}")
         p6.metric("vs 200-DMA", f"{(last['SPX']/last['SMA200']-1)*100:+.1f}%", f"200D: {last['SMA200']:,.0f}")
@@ -954,19 +922,19 @@ def render_dashboard():
         with st.expander("Engine Criteria Breakdown", expanded=False):
             k1, k2, k3, k4, k5 = st.columns(5)
             with k1:
-                st.markdown(f"**🔴 200D & 🟠 Conf Top (`{top_conf_pts:.0f}/10`)**")
+                st.markdown("**🔴 200D Reject & 🟠 Liq Drain**")
                 st.markdown("\n".join([
-                    chk(blw_200_10 and ma200_wk, "≥10/15d below flat/declining 200-DMA"),
-                    chk(kiss_200_l and rej_200_l, "Kissed 200D [-1.5%,+2%] & rejected"),
-                    chk(fc1, "HY OAS > 20-DMA"),
-                    chk(fc2 and fc3, "RSP/XLY & SMH lagging 20D"),
-                    chk(fc5, "VIX compressed or ≥32% crush retest"),
+                    chk(blw_200_10 and ma200_wk, "200D: ≥10/15d below weak 200-DMA"),
+                    chk(kiss_200_l and rej_200_l, "200D: Kissed [-1.5%,+2%] & rejected"),
+                    chk(anti_qe_l, f"Anti-QE Veto (< +$75B): {liq_str}"),
+                    chk(in_bear_l and arm_liq_l, f"Liq Drain Armed (≤ -$75B + ≥3% bounce)"),
+                    chk(broke_5d_l, "Liq Drain Trigger: 5-day low break"),
                 ]))
             with k2:
                 st.markdown("**💎 VIX Exhaustion T1 / ⚡ T2**")
                 st.markdown("\n".join([
                     chk(arm_t1_now or arm_t1_hist, f"T1 Armed (Ratio ≥1.05 & VRP ≥10): {vrp_val:+.1f}"),
-                    chk(arm_t2_now or arm_t2_hist, f"T2 Armed (Ratio ≥1.01 & VRP ≥6)"),
+                    chk(arm_t2_now or arm_t2_hist, "T2 Armed (Ratio ≥1.01 & VRP ≥6)"),
                     chk(vix_wick_val <= -5.0, f"Intraday Wick ≤ -5% ({vix_wick_val:.1f}%)"),
                     chk(vix_red_l, "First Red VIX Close Confirmation"),
                 ]))
@@ -1015,13 +983,13 @@ def render_dashboard():
             bt_days = st.slider("Trading Days From Peak", 150, 650, 420, 20)
 
         score_meta = [
-            ("Sig_Top_200D",       "🔴 200-DMA Rejection",        "10–25d Short",  True),
-            ("Sig_Top_Confluence", "🟠 Macro Confluence Top",     "10–25d Short",  True),
-            ("Sig_VIX_Bottom_T1",  "💎 VIX Exhaustion T1 (Rare)", "21d Snapback",  False),
-            ("Sig_VIX_Bottom_T2",  "⚡ VIX Exhaustion T2 (Freq)", "21d Tactical",  False),
-            ("Sig_Flow_Bounce",    "🟡 Flow & Vol Bounce",        "5-DMA Exit",    False),
-            ("Sig_Breadth_Thrust", "🔵 Breadth & Vol Thrust",     "20–60d Rally",  False),
-            ("Sig_Gen_Bottom",     "🟢 Generational Bottom",      "60d+ Turn",     False),
+            ("Sig_Top_200D",       "🔴 200-DMA Reject (+Anti-QE)", "21d Short",     True),
+            ("Sig_Top_LiqDrain",   "🟠 Fed Liquidity Drain (10d)", "10d Short",     True),
+            ("Sig_VIX_Bottom_T1",  "💎 VIX Exhaustion T1 (Rare)",  "21d Snapback",  False),
+            ("Sig_VIX_Bottom_T2",  "⚡ VIX Exhaustion T2 (Freq)",  "21d Tactical",  False),
+            ("Sig_Flow_Bounce",    "🟡 Flow & Vol Bounce",         "5-DMA Exit",    False),
+            ("Sig_Breadth_Thrust", "🔵 Breadth & Vol Thrust",      "20–60d Rally",  False),
+            ("Sig_Gen_Bottom",     "🟢 Generational Bottom",       "60d+ Turn",     False),
         ]
         rows = []
         for k, lbl, horizon_lbl, is_top in score_meta:
