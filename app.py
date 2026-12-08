@@ -10,11 +10,18 @@ st.set_page_config(page_title="Macro Cycle & Capitulation Engine", layout="wide"
 # ==============================================================================
 # HELPERS
 # ==============================================================================
-def to_naive_index(idx):
-    dt = pd.to_datetime(idx, errors="coerce", utc=True)
-    return dt.tz_convert("America/New_York").tz_localize(None)
+def to_naive_index(idx, is_intraday=False):
+    dt = pd.to_datetime(idx, errors="coerce")
+    if getattr(dt, "tz", None) is not None:
+        if is_intraday:
+            dt = dt.tz_convert("America/New_York").tz_localize(None)
+        else:
+            dt = dt.tz_localize(None)
+    if not is_intraday:
+        dt = dt.normalize()
+    return dt
 
-def extract_series(df_or_s, col_name=None):
+def extract_series(df_or_s, col_name=None, is_intraday=False):
     if isinstance(df_or_s, pd.Series):
         s = df_or_s.dropna()
     elif col_name and col_name in df_or_s.columns:
@@ -23,7 +30,7 @@ def extract_series(df_or_s, col_name=None):
     else:
         s = df_or_s.iloc[:, 0].dropna()
     s = s.copy()
-    s.index = to_naive_index(s.index)
+    s.index = to_naive_index(s.index, is_intraday=is_intraday)
     s = s[s.index.notna()]
     s = s[~s.index.duplicated(keep="last")].sort_index()
     return s
@@ -32,7 +39,7 @@ def align_ffill(series, target_index, limit=None):
     if series is None or len(series) == 0:
         return pd.Series(np.nan, index=target_index)
     s = series.copy()
-    s.index = to_naive_index(s.index)
+    s.index = to_naive_index(s.index, is_intraday=False)
     s = s[s.index.notna()]
     s = s[~s.index.duplicated(keep="last")].sort_index()
     union_idx = target_index.union(s.index).sort_values()
@@ -44,7 +51,7 @@ def load_fred_csv(series_id):
     s = pd.read_csv(url, index_col=0, parse_dates=True)
     s.columns = [series_id]
     s[series_id] = pd.to_numeric(s[series_id], errors="coerce")
-    s.index = to_naive_index(s.index)
+    s.index = to_naive_index(s.index, is_intraday=False)
     s = s[s.index.notna()]
     s = s[~s.index.duplicated(keep="last")].sort_index()
     return s
@@ -108,7 +115,6 @@ def chk(flag, text):
     return f"- {'✅' if flag else '⬜'} {text}"
 
 def render_signal_alert(active_alerts):
-    """Prominent top-of-page alert banner whenever 1+ signals are firing."""
     if not active_alerts:
         return
     has_top = any(a["side"] == "SHORT" for a in active_alerts)
@@ -178,8 +184,8 @@ def render_binary_hero(title, verdict, confidence, band_label, action_text, meta
 def load_live_data():
     tickers = [
         "^GSPC", "^VIX", "^VIX3M", "^VIX9D", "^VVIX", "^MOVE",
-        "DX-Y.NYB", "GC=F", "SI=F", "GDX", "GLD", "HYG", "TLT",
-        "SPY", "SMH", "IVE", "IVW"
+        "DX-Y.NYB", "GC=F", "SI=F", "GDX", "GLD", "HYG", "IEI", "TLT",
+        "SPY", "IVE", "IVW"
     ]
     raw = yf.download(tickers, period="2y", auto_adjust=False, progress=False)
     close_df = raw["Close"] if "Close" in raw else raw
@@ -190,7 +196,7 @@ def load_live_data():
         "^GSPC": "SPX", "^VIX": "VIX", "^VIX3M": "VIX3M", "^VIX9D": "VIX9D",
         "^VVIX": "VVIX", "^MOVE": "MOVE", "DX-Y.NYB": "DXY",
         "GC=F": "GOLD", "SI=F": "SILVER", "GDX": "GDX", "GLD": "GLD",
-        "HYG": "HYG", "TLT": "TLT", "SPY": "SPY", "SMH": "SMH",
+        "HYG": "HYG", "IEI": "IEI", "TLT": "TLT", "SPY": "SPY",
         "IVE": "IVE", "IVW": "IVW"
     }
     for k, v in col_map.items():
@@ -223,11 +229,18 @@ def load_live_data():
     ]:
         try:
             s = load_fred_csv(sid)[sid]
+            if col == "HY_OAS":
+                df["HY_OAS_RAW"] = s.reindex(df.index)
             df[col] = align_ffill(s, df.index)
         except Exception:
+            if col == "HY_OAS":
+                df["HY_OAS_RAW"] = np.nan
             df[col] = np.nan
 
+    # Preserve raw HY_OAS before ffill for exact lag detection
+    hy_raw = df["HY_OAS_RAW"].copy()
     df = df.ffill().dropna(subset=["SPX", "VIX"])
+    df["HY_OAS_RAW"] = hy_raw.reindex(df.index)
 
     # Net Fed Liquidity ($B): WALCL (M) - TGA (M) - RRP (B)
     df["Net_Liq_B"] = (df["WALCL"] / 1000.0) - (df["TGA"] / 1000.0) - df["RRP"].fillna(0.0)
@@ -275,8 +288,6 @@ def load_live_data():
     df["TIPS_CHG_BP"] = df["DFII10"].diff() * 100.0
 
     # Internals & Factor Ratios
-    df["SMH_SPY"]    = df["SMH"] / df["SPY"]
-    df["SMH_SPY_20"] = df["SMH_SPY"].rolling(20).mean()
     df["IVE_IVW"]    = df["IVE"] / df["IVW"]
     df["IVE_IVW_20"] = df["IVE_IVW"].rolling(20).mean()
     df["SPY_VOL_20"] = df["SPY_VOL"].rolling(20).mean()
@@ -301,10 +312,10 @@ def load_intraday_tape():
         raw = yf.download(["^GSPC", "^VIX"], period="5d", interval="15m", auto_adjust=False, progress=False)
         if raw.empty or "Close" not in raw:
             return None
-        spx_l = extract_series(raw["Low"], "^GSPC")
-        spx_c = extract_series(raw["Close"], "^GSPC")
-        vix_h = extract_series(raw["High"], "^VIX")
-        vix_c = extract_series(raw["Close"], "^VIX")
+        spx_l = extract_series(raw["Low"], "^GSPC", is_intraday=True)
+        spx_c = extract_series(raw["Close"], "^GSPC", is_intraday=True)
+        vix_h = extract_series(raw["High"], "^VIX", is_intraday=True)
+        vix_c = extract_series(raw["Close"], "^VIX", is_intraday=True)
         tdf = pd.DataFrame({"SPX_L": spx_l, "SPX_C": spx_c, "VIX_H": vix_h, "VIX_C": vix_c}).dropna()
         if len(tdf) < 12:
             return None
@@ -580,6 +591,19 @@ def render_dashboard():
         last["RSI5"]      = np.clip(last["RSI5"] + sim_spx_pct * 4.5, 2.0, 98.0)
         last["RSI2"]      = np.clip(last["RSI2"] + sim_spx_pct * 8.0, 1.0, 99.0)
 
+    # --- SAME-DAY (T+0) HY OAS NOWCAST VIA HYG / IEI DURATION MATH ---
+    hy_nowcast_str = f"20D {last['HY_SMA20']:.2f}%"
+    last_fred_dt = df["HY_OAS_RAW"].last_valid_index()
+    if last_fred_dt is not None and pd.notna(df.loc[last_fred_dt, "HYG"]) and pd.notna(df.loc[last_fred_dt, "IEI"]):
+        base_oas = float(df.loc[last_fred_dt, "HY_OAS_RAW"])
+        r_hyg = (float(last["HYG"]) / float(df.loc[last_fred_dt, "HYG"])) - 1.0
+        r_iei = (float(last["IEI"]) / float(df.loc[last_fred_dt, "IEI"])) - 1.0
+        # Effective durations: HYG = 3.14 yrs, IEI = 4.26 yrs
+        d_oas_pct = ((-r_hyg / 3.14) + (r_iei / 4.26)) * 100.0
+        est_oas = max(0.0, base_oas + d_oas_pct)
+        d_bps = d_oas_pct * 100.0
+        hy_nowcast_str = f"T+0 Est: {est_oas:.2f}% ({d_bps:+.0f} bps)"
+
     # --- MACRO REGIME & SHOCK CLASSIFICATION ---
     credit_stress = bool(pd.notna(last["HY_OAS"]) and pd.notna(last["HY_SMA20"]) and last["HY_OAS"] > last["HY_SMA20"])
     rate_stress   = bool(
@@ -627,7 +651,7 @@ def render_dashboard():
     arm_liq_l    = bool(((bounce_20_s.rolling(10).max() >= 3.0) & (df["Liq_4w_B"] <= -75.0)).tail(5).any())
     top_liq_trig = bool(in_bear_l and arm_liq_l and broke_5d_l)
 
-    # TOP 3: Bear-Rally Squeeze Top (Armed by Sidebar Bear Regime Mode)
+    # TOP 3: Bear-Rally Squeeze Top
     sqz_raw_l    = bool((last["RSI5"] >= 70.0) and (last["BB_Z"] >= 1.05) and (last["VIX_Z"] <= -0.70))
     top_sqz_trig = bool(bear_mode and sqz_raw_l)
 
@@ -791,7 +815,7 @@ def render_dashboard():
         })
 
     # ==========================================================================
-    # HEADER, PROMINENT ALERT BANNER & TOP STRIP
+    # HEADER, PROMINENT ALERT BANNER & STREAMLINED 7-CARD STRIP
     # ==========================================================================
     st.title("Macro Cycle & Capitulation Engine")
     ts_str = tape["timestamp"] if tape else df.index[-1].strftime("%Y-%m-%d")
@@ -799,17 +823,20 @@ def render_dashboard():
     sim_badge  = " | ⚠️ **SIMULATOR ACTIVE**" if sim_on else ""
     st.caption(f"Updated: **{ts_str}** | Macro: **{macro_regime}** | Shock Profile: **{shock_profile}**{bear_badge}{sim_badge}")
 
-    # Prominent Alert Banner (Top of Page, Above Tabs)
     render_signal_alert(active_alerts)
 
-    cta_lbl = "Crowded Short" if cta_z_val <= -1.75 else ("Crowded Long" if cta_z_val >= 1.75 else "Neutral")
-    c1, c2, c3, c4, c5, c6 = st.columns(6)
-    c1.metric("S&P 500", f"{last['SPX']:,.2f}", f"{(last['SPX']/prev['SPX']-1)*100:+.2f}%")
-    c2.metric("Spot VIX", f"{spot_vix:.1f}", f"VIX/3M {vix3m_rat:.2f} | VRP {vrp_val:+.1f}" if pd.notna(vix3m_rat) and pd.notna(vrp_val) else "")
-    c3.metric("RSI(5) / BB Z", f"{last['RSI5']:.1f}", f"BB {last['BB_Z']:+.2f}σ | VIX {last['VIX_Z']:+.2f}σ")
-    c4.metric("Net Fed Liq (4w)", liq_str, "🔴 Drain" if liq_drain_l else ("🟢 QE Flood" if not anti_qe_l else "Neutral"))
-    c5.metric("HY Credit OAS", f"{last['HY_OAS']:.2f}%", f"20D {last['HY_SMA20']:.2f}%")
-    c6.metric("Gold / GSR", f"${last['GOLD']:,.0f}", f"GSR {last['GSR']:.1f}")
+    # Row 1: Core Market & Regime (4 Cards)
+    r1c1, r1c2, r1c3, r1c4 = st.columns(4)
+    r1c1.metric("S&P 500", f"{last['SPX']:,.2f}", f"{(last['SPX']/prev['SPX']-1)*100:+.2f}%")
+    r1c2.metric("Spot VIX", f"{spot_vix:.1f}", f"VIX/3M {vix3m_rat:.2f} | VRP {vrp_val:+.1f}" if pd.notna(vix3m_rat) and pd.notna(vrp_val) else "", delta_color="off")
+    r1c3.metric("Net Fed Liq (4w)", liq_str, "🔴 Drain (≤-$75B)" if liq_drain_l else ("🟢 QE Flood (≥+$75B)" if not anti_qe_l else "Neutral"), delta_color="off")
+    r1c4.metric("vs 200-DMA", f"{(last['SPX']/last['SMA200']-1)*100:+.1f}%", f"200D: {last['SMA200']:,.0f}", delta_color="off")
+
+    # Row 2: Credit Nowcast, Momentum & Gold (3 Cards)
+    r2c1, r2c2, r2c3 = st.columns(3)
+    r2c1.metric("HY Credit OAS", f"{last['HY_OAS']:.2f}%", hy_nowcast_str, delta_color="off")
+    r2c2.metric("RSI(5) / Stretch", f"{last['RSI5']:.1f}", f"BB {last['BB_Z']:+.2f}σ | VIX {last['VIX_Z']:+.2f}σ", delta_color="off")
+    r2c3.metric("Gold / GSR", f"${last['GOLD']:,.0f}", f"GSR {last['GSR']:.1f}", delta_color="off")
 
     t1, t2, t3, t4, t5 = st.tabs([
         "Market Overview",
@@ -841,20 +868,8 @@ def render_dashboard():
             sqz_note = " | 🟣 Squeeze Top Ready (Arm Bear Mode in Sidebar)" if (sqz_raw_l and not bear_mode) else ""
             st.info(
                 f"⚪ **STANDBY — NO ACTIVE SIGNAL** | "
-                f"Net Fed Liq (4w Δ): **{liq_str}** | "
-                f"VRP: **{vrp_val:+.1f}** | "
-                f"RSI(5): **{last['RSI5']:.1f}** | "
-                f"CTA: **{cta_z_val:+.2f}σ** ({cta_lbl}) | "
                 f"Master Bottom Filter ({master_filter_name}): **{master_filter_state}**{sqz_note}"
             )
-
-        smh_d = (last["SMH_SPY"] / last["SMH_SPY_20"] - 1.0) * 100.0 if pd.notna(last["SMH_SPY_20"]) else 0.0
-        p1, p2, p3, p4, p5 = st.columns(5)
-        p1.metric("CTA Positioning", f"{cta_z_val:+.2f}σ", cta_lbl)
-        p2.metric("VIX 20d Z-Score", f"{last['VIX_Z']:+.2f}σ", "Squeeze Top ≤ -0.70σ")
-        p3.metric("Semis (SMH/SPY)", "🔴 Weak" if smh_d < 0 else "🟢 Strong", f"{smh_d:+.1f}% vs 20D")
-        p4.metric("2x ATR Stops (L / S)", stop_long, f"Short: {stop_short}")
-        p5.metric("vs 200-DMA", f"{(last['SPX']/last['SMA200']-1)*100:+.1f}%", f"200D: {last['SMA200']:,.0f}")
 
         default_live = [s[0] for s in sig_styles if (s[0] != "Sig_Top_Squeeze" or bear_mode)]
         c_sl1, c_sl2 = st.columns([1.2, 2.8])
@@ -894,6 +909,15 @@ def render_dashboard():
             legend=dict(orientation="h", yanchor="bottom", y=1.03, xanchor="left", x=0)
         )
         st.plotly_chart(fig_live, use_container_width=True, theme=None)
+
+        with st.expander("📖 Dashboard Key & Glossary (Plain-English Guide)", expanded=False):
+            st.markdown("""
+            * **Spot VIX (`VIX/3M` | `VRP`):** Measures market fear. When `VIX/3M ≥ 1.01`, short-term panic is higher than 3-month fear (curve inverted). **VRP** (`VIX − 20d Realized Vol`) measures whether implied fear is outrunning actual market movement—bottoms require `VRP ≥ +6` (Tier 2) or `≥ +10` (Tier 1).
+            * **Net Fed Liq (4w):** 4-week change in actual cash in the banking system (`Fed Balance Sheet − Treasury Account − Reverse Repo`). A drain of **`≤ -$75B`** arms the 10-day Liquidity Drain short; a flood of **`≥ +$75B`** vetoes shorts (don't fight QE).
+            * **HY Credit OAS (+T+0 Est):** Extra yield junk-bond borrowers pay over Treasuries. Because official FRED data lags by 1–2 days, **T+0 Est** estimates today's live spread using duration-adjusted `HYG` vs. `IEI` returns.
+            * **RSI(5) / BB Z / VIX Z:** Measures short-term bear-rally squeezes. In **Bear Regime Mode**, `RSI(5) ≥ 70` (overbought), `BB Z ≥ +1.05σ` (price stretched above 20-day average), and `VIX Z ≤ -0.70σ` (fear crushed) fires the **Bear-Rally Squeeze Top**.
+            * **Gold / GSR:** Spot gold price and the Gold-to-Silver Ratio (`Gold ÷ Silver`). Falling GSR from high levels (`≥ 85`) signals risk appetite returning to precious metals.
+            """)
 
         with st.expander("Engine Criteria Breakdown", expanded=False):
             k1, k2, k3, k4 = st.columns(4)
@@ -1225,6 +1249,16 @@ def render_dashboard():
         ])
         st.dataframe(gold_tbl, use_container_width=True, hide_index=True)
 
+        with st.expander("📖 Plain-English Guide to the 6 Gold Pillars", expanded=False):
+            st.markdown("""
+            * **Real Yield or 2Y Treasury Plunge (+20%):** Gold pays no interest, so rising rates crush it. This checks if inflation-adjusted 10Y yields (`TIPS`) or 2Y Treasury yields have rolled over—removing gold's biggest headwind.
+            * **Fed Balance Sheet / Rate-Cut Pricing (+20%):** Checks if the Fed is printing money again (`WALCL` rising) or if the bond market is pricing in aggressive rate cuts (`2Y yield` falling well below Fed Funds).
+            * **Cross-Asset Divergence vs. S&P 500 (+15%):** Checks if stocks are still weak (`< 50-DMA`) while gold stops falling and outperforms—showing capital rotating out of equities into gold.
+            * **Rolling 10d Dollar Decoupling (+15%):** A rising U.S. dollar (`DXY`) normally pushes gold down. If the dollar is still climbing and gold refuses to drop, big buyers are absorbing the selling.
+            * **Gold/Silver Ratio Rollover & Miners (+10%):** Silver and miners (`GDX`) get hit hardest in panics. When silver starts outperforming gold (`GSR` dropping) and miners firm up, risk appetite is returning to metals.
+            * **Peak VIX (>48) Margin-Call Bridge (+20%):** In crashes, funds sell gold just to raise cash for stock margin calls. Once VIX peaks and cools off, forced liquidation ends and gold typically rebounds sharply.
+            """)
+
         st.markdown("---")
         st.markdown("### Why Gold?")
         st.info(
@@ -1251,7 +1285,7 @@ def render_dashboard():
 
         with st.expander("📖 Explainer: Key Findings from S&P 500 Weekday Metrics", expanded=True):
             st.markdown("""
-            * **Monday & Wednesday Strength vs. Thursday Weakness:** Across modern 10-year (2017–2026) and 30-year (1997–2026) windows, compounded S&P 500 returns are heavily skewed by day of the week—with **Mondays and Wednesdays** carrying a disproportionate share of gains while **Thursdays** consistently lag.
+            * **Weekday Drift:** Across 10-year and 30-year windows, compounded S&P 500 returns are unevenly distributed across Monday–Friday.
             * **Outlier Resilience:** Comparing **medians** and toggling off the **top/bottom 3 outlier days** separates structural weekday drift from a handful of crash or short-squeeze sessions.
             * **Overnight vs. Intraday Split:** Separating `Prev Close → Open` (overnight gaps) from `Open → Close` (cash-session trading) exposes whether a weekday's edge comes from futures positioning overnight or regular-hours flow.
             * **Regime & OpEx Filters:** Splitting by **VIX <= 22 vs. VIX > 22** isolates calm-market drift from high-volatility mean reversion, while **Monthly OpEx Week (3rd Friday)** vs. Regular Weeks tests whether dealer gamma pinning and VIX settlement distort weekday returns.
@@ -1310,14 +1344,18 @@ def render_dashboard():
             st.dataframe(w_stats, use_container_width=True, hide_index=True)
 
             fig_w = make_subplots(
-                rows=1, cols=2,
+                rows=2, cols=1, vertical_spacing=0.14,
                 subplot_titles=("Compounded Total Return by Weekday (%)", "Overnight vs. Intraday Compounded Return (%)")
             )
             bar_cols = ["#22c55e" if x >= 0 else "#ef4444" for x in w_stats["Compounded %"]]
             fig_w.add_trace(go.Bar(x=w_stats["Weekday"], y=w_stats["Compounded %"], marker_color=bar_cols, name="Total Close-to-Close"), row=1, col=1)
-            fig_w.add_trace(go.Bar(x=w_stats["Weekday"], y=w_stats["Overnight Comp %"], marker_color="#38bdf8", name="Overnight (Close→Open)"), row=1, col=2)
-            fig_w.add_trace(go.Bar(x=w_stats["Weekday"], y=w_stats["Intraday Comp %"], marker_color="#f59e0b", name="Intraday (Open→Close)"), row=1, col=2)
-            fig_w.update_layout(height=420, barmode="group", template="plotly_dark", margin=dict(l=20, r=20, t=35, b=20))
+            fig_w.add_trace(go.Bar(x=w_stats["Weekday"], y=w_stats["Overnight Comp %"], marker_color="#38bdf8", name="Overnight (Close→Open)"), row=2, col=1)
+            fig_w.add_trace(go.Bar(x=w_stats["Weekday"], y=w_stats["Intraday Comp %"], marker_color="#f59e0b", name="Intraday (Open→Close)"), row=2, col=1)
+            fig_w.update_layout(
+                height=620, barmode="group", template="plotly_dark",
+                margin=dict(l=20, r=20, t=40, b=20),
+                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0)
+            )
             st.plotly_chart(fig_w, use_container_width=True, theme=None)
         else:
             st.warning("No trading days match the selected filter combination.")
