@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import streamlit as st
 import pandas as pd
 import numpy as np
@@ -9,6 +10,10 @@ st.set_page_config(page_title="Macro Cycle & Capitulation Engine", layout="wide"
 
 SECTORS = ["XLK", "XLF", "XLY", "XLE", "XLI", "XLV", "XLP", "XLU", "XLB"]
 PEAK_BYPASS_DATE = pd.Timestamp("2026-10-06")
+FRED_SERIES = [
+    "BAMLH0A0HYM2", "DFII10", "DGS10", "DGS2", "T10Y2Y",
+    "DFF", "WALCL", "WTREGEN", "RRPONTSYD", "GVZCLS"
+]
 
 # ==============================================================================
 # HELPERS
@@ -45,15 +50,25 @@ def align_ffill(series, target_index, limit=None):
     aligned = s.reindex(union_idx).ffill(limit=limit)
     return aligned.reindex(target_index)
 
-def load_fred_csv(series_id):
-    url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}"
-    s = pd.read_csv(url, index_col=0, parse_dates=True)
-    s.columns = [series_id]
-    s[series_id] = pd.to_numeric(s[series_id], errors="coerce")
-    s.index = to_naive_index(s.index, is_intraday=False)
-    s = s[s.index.notna()]
-    s = s[~s.index.duplicated(keep="last")].sort_index()
-    return s
+def _fetch_single_fred(series_id):
+    try:
+        url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}"
+        s = pd.read_csv(url, index_col=0, parse_dates=True).iloc[:, 0]
+        s = pd.to_numeric(s, errors="coerce").dropna()
+        s.index = to_naive_index(s.index, is_intraday=False)
+        s = s[s.index.notna()]
+        s = s[~s.index.duplicated(keep="last")].sort_index()
+        s.name = series_id
+        return series_id, s
+    except Exception:
+        return series_id, pd.Series(dtype=float, name=series_id)
+
+@st.cache_data(ttl=14400, show_spinner=False)
+def load_all_fred(_cache_v=5):
+    """Download all 10 FRED series in parallel, cached for 4 hours."""
+    with ThreadPoolExecutor(max_workers=len(FRED_SERIES)) as ex:
+        results = dict(ex.map(_fetch_single_fred, FRED_SERIES))
+    return results
 
 def calc_rsi(series, period=14):
     delta = series.diff()
@@ -280,25 +295,6 @@ def _normalize_ohlc(df: pd.DataFrame) -> pd.DataFrame:
     out.index = to_naive_index(out.index, is_intraday=False)
     return out[out.index.notna()].sort_index()
 
-@st.cache_data(ttl=3600, show_spinner=False)
-def fetch_gold_tactical_extras(start: str = "2020-01-01"):
-    try:
-        gld_raw = yf.download("GLD", start=start, auto_adjust=False, progress=False)
-        gld_df = _normalize_ohlc(gld_raw)[["Close", "Volume"]].dropna()
-    except Exception:
-        gld_df = pd.DataFrame(columns=["Close", "Volume"])
-
-    try:
-        url = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=GVZCLS"
-        gvz = pd.read_csv(url, index_col=0, parse_dates=True).iloc[:, 0]
-        gvz = pd.to_numeric(gvz, errors="coerce").dropna()
-        gvz.index = to_naive_index(gvz.index, is_intraday=False)
-        gvz.name = "GVZ"
-    except Exception:
-        gvz = pd.Series(dtype=float, name="GVZ")
-
-    return gld_df, gvz
-
 def compute_tactical_pillars(gc_df: pd.DataFrame, gld_df=None, gvz_series=None) -> pd.DataFrame:
     out = _normalize_ohlc(gc_df)[["Open", "High", "Low", "Close"]].dropna().copy()
     c, h, l = out["Close"], out["High"], out["Low"]
@@ -421,14 +417,6 @@ def evaluate_gold_tactical_overlay(
     qualitative_override: int = 0,
     latch_days: int = 45,
 ) -> dict:
-    if gld_df is None or gvz_series is None:
-        start_str = str(pd.to_datetime(gc_df.index.min()).date())
-        fetched_gld, fetched_gvz = fetch_gold_tactical_extras(start=start_str)
-        if gld_df is None:
-            gld_df = fetched_gld
-        if gvz_series is None:
-            gvz_series = fetched_gvz
-
     df = compute_tactical_pillars(gc_df, gld_df=gld_df, gvz_series=gvz_series)
 
     invalidation_mask = None
@@ -658,10 +646,10 @@ def render_gold_tactical_overlay(gc_df: pd.DataFrame, secular_score_series: pd.S
     return res
 
 # ==============================================================================
-# 1. DATA LOADERS (SECTORS, NIKKEI 1990, LIVE, INTRADAY, HISTORICAL)
+# 1. DATA LOADERS (DECOUPLED & PARALLELIZED)
 # ==============================================================================
-@st.cache_data(ttl=3600)
-def load_sector_etfs(_cache_v=4):
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_sector_etfs(_cache_v=5):
     raw = yf.download(SECTORS, start="1999-01-01", auto_adjust=True, progress=False)
     close_df = raw["Close"] if "Close" in raw else raw
     frames = {}
@@ -672,8 +660,8 @@ def load_sector_etfs(_cache_v=4):
         return pd.DataFrame()
     return pd.concat(frames, axis=1).sort_index().ffill()
 
-@st.cache_data(ttl=86400)
-def load_nikkei_1990(_cache_v=4):
+@st.cache_data(ttl=86400, show_spinner=False)
+def load_nikkei_1990(_cache_v=5):
     try:
         raw = yf.download("^N225", start="1989-12-28", end="1993-06-01", auto_adjust=False, progress=False)
         close_df = raw["Close"] if "Close" in raw else raw
@@ -681,8 +669,8 @@ def load_nikkei_1990(_cache_v=4):
     except Exception:
         return pd.Series(dtype=float)
 
-@st.cache_data(ttl=120)
-def load_live_data(_cache_v=4):
+@st.cache_data(ttl=120, show_spinner=False)
+def load_live_data(_cache_v=5):
     tickers = [
         "^GSPC", "^VIX", "^VIX3M", "^VIX9D", "^VVIX", "^MOVE",
         "DX-Y.NYB", "GC=F", "SI=F", "GDX", "GLD", "HYG", "IEI", "TLT",
@@ -690,6 +678,7 @@ def load_live_data(_cache_v=4):
     ]
     raw = yf.download(tickers, period="2y", auto_adjust=False, progress=False)
     close_df = raw["Close"] if "Close" in raw else raw
+    fred = load_all_fred(_cache_v=_cache_v)
 
     spx_c = extract_series(close_df, "^GSPC")
     df = pd.DataFrame(index=spx_c.index)
@@ -703,7 +692,6 @@ def load_live_data(_cache_v=4):
     for k, v in col_map.items():
         df[v] = extract_series(close_df, k).reindex(df.index) if k in close_df.columns else np.nan
 
-    # Extract Gold OHLC for Layer 2 Tactical Overlay
     for fld, col in [("Open", "GOLD_O"), ("High", "GOLD_H"), ("Low", "GOLD_L")]:
         if fld in raw and "GC=F" in raw[fld].columns:
             df[col] = extract_series(raw[fld], "GC=F").reindex(df.index)
@@ -721,10 +709,11 @@ def load_live_data(_cache_v=4):
     else:
         df["VIX_H"] = df["VIX"]
 
-    if "Volume" in raw and "SPY" in raw["Volume"].columns:
-        df["SPY_VOL"] = extract_series(raw["Volume"], "SPY").reindex(df.index)
-    else:
-        df["SPY_VOL"] = np.nan
+    for tk, vcol in [("SPY", "SPY_VOL"), ("GLD", "GLD_VOL")]:
+        if "Volume" in raw and tk in raw["Volume"].columns:
+            df[vcol] = extract_series(raw["Volume"], tk).reindex(df.index)
+        else:
+            df[vcol] = np.nan
 
     for sid, col in [
         ("BAMLH0A0HYM2", "HY_OAS"),
@@ -737,15 +726,10 @@ def load_live_data(_cache_v=4):
         ("WTREGEN", "TGA"),
         ("RRPONTSYD", "RRP"),
     ]:
-        try:
-            s = load_fred_csv(sid)[sid]
-            if col == "HY_OAS":
-                df["HY_OAS_RAW"] = s.reindex(df.index)
-            df[col] = align_ffill(s, df.index)
-        except Exception:
-            if col == "HY_OAS":
-                df["HY_OAS_RAW"] = np.nan
-            df[col] = np.nan
+        s = fred.get(sid, pd.Series(dtype=float))
+        if col == "HY_OAS":
+            df["HY_OAS_RAW"] = s.reindex(df.index) if len(s) else np.nan
+        df[col] = align_ffill(s, df.index)
 
     hy_raw = df["HY_OAS_RAW"].copy()
     df = df.ffill().dropna(subset=["SPX", "VIX"])
@@ -814,7 +798,7 @@ def load_live_data(_cache_v=4):
 
     return df
 
-@st.cache_data(ttl=120)
+@st.cache_data(ttl=120, show_spinner=False)
 def load_intraday_tape():
     try:
         raw = yf.download(["^GSPC", "^VIX"], period="5d", interval="15m", auto_adjust=False, progress=False)
@@ -850,14 +834,15 @@ def load_intraday_tape():
     except Exception:
         return None
 
-@st.cache_data(ttl=86400)
-def load_historical_signals(_cache_v=4):
+@st.cache_data(ttl=86400, show_spinner=False)
+def load_historical_signals(_cache_v=5):
     raw_spx = yf.download("^GSPC", start="1929-01-01", auto_adjust=False, progress=False)
     raw_mod = yf.download(
         ["^VIX", "^VIX3M", "DX-Y.NYB", "SPY"],
         start="1990-01-01", auto_adjust=False, progress=False
     )
     sector_df = load_sector_etfs(_cache_v=_cache_v)
+    fred      = load_all_fred(_cache_v=_cache_v)
 
     spx_c = extract_series(raw_spx, "Close")
     h = pd.DataFrame(index=spx_c.index)
@@ -906,11 +891,7 @@ def load_historical_signals(_cache_v=4):
         ("WTREGEN", "TGA"),
         ("RRPONTSYD", "RRP"),
     ]:
-        try:
-            s = load_fred_csv(sid)[sid]
-            h[col] = align_ffill(s, h.index, limit=15)
-        except Exception:
-            h[col] = np.nan
+        h[col] = align_ffill(fred.get(sid, pd.Series(dtype=float)), h.index, limit=15)
 
     h["Net_Liq_B"] = (h["WALCL"] / 1000.0) - (h["TGA"] / 1000.0) - h["RRP"].fillna(0.0)
     h["Liq_4w_B"]  = h["Net_Liq_B"].diff(20)
@@ -1014,17 +995,18 @@ st.sidebar.checkbox("Enable What-If Simulator", value=False, key="sim_on")
 sim_enabled = st.session_state["sim_on"]
 st.sidebar.slider("Simulated SPX Move (%)", -15.0, 15.0, 0.0, 0.5, disabled=not sim_enabled, key="sim_spx_pct")
 st.sidebar.slider("Simulated Spot VIX", 10.0, 85.0, 22.0, 0.5, disabled=not sim_enabled, key="sim_vix_val")
-st.sidebar.caption("Live feeds auto-refresh every 2 minutes.")
+st.sidebar.caption("Live prices refresh every 2m; FRED macro caches for 4h.")
 
 # ==============================================================================
 # 3. AUTO-REFRESHING LIVE DASHBOARD FRAGMENT
 # ==============================================================================
 @st.fragment(run_every="2m")
 def render_dashboard():
-    df_raw      = load_live_data(_cache_v=4).copy()
-    sector_df   = load_sector_etfs(_cache_v=4)
-    hist_df     = load_historical_signals(_cache_v=4)
-    nikkei_1990 = load_nikkei_1990(_cache_v=4)
+    df_raw      = load_live_data(_cache_v=5).copy()
+    sector_df   = load_sector_etfs(_cache_v=5)
+    hist_df     = load_historical_signals(_cache_v=5)
+    nikkei_1990 = load_nikkei_1990(_cache_v=5)
+    fred_cache  = load_all_fred(_cache_v=5)
     tape        = load_intraday_tape()
 
     if len(df_raw) < 65:
@@ -1099,6 +1081,16 @@ def render_dashboard():
     arm_t1_hist  = ((df["VIX_Ratio"].tail(5) >= 1.05) & (df["VRP"].tail(5) >= 10.0)).any()
     arm_t1_now   = bool(pd.notna(last["VIX_Ratio"]) and pd.notna(vrp_val) and (last["VIX_Ratio"] >= 1.05) and (vrp_val >= 10.0))
     vix_t1_trig  = bool((arm_t1_now and (vix_wick_val <= -5.0)) or ((arm_t1_hist or arm_t1_now) and vix_red_l))
+
+    # Legacy signal live criteria (for Criteria Breakdown expander)
+    arm_t2_hist  = ((df["VIX_Ratio"].tail(5) >= 1.01) & (df["VRP"].tail(5) >= 6.0)).any()
+    arm_t2_now   = bool(pd.notna(last["VIX_Ratio"]) and pd.notna(vrp_val) and (last["VIX_Ratio"] >= 1.01) and (vrp_val >= 6.0))
+    dd_peak_l    = (last["SPX"] / df["SPX"].tail(252).max() - 1.0) * 100.0
+    flow_stress  = (dd_peak_l <= -10.0) or (last["VIX"] > 28.0)
+    flow_rsi2    = ((last["RSI2"] < 5.0) and (prev["RSI2"] < 10.0)) or (last["RSI2"] < 2.5)
+    flow_atr     = (last["SMA20"] - last["SPX"]) >= (2.0 * last["ATR14"])
+    cta_z_val    = float(last["CTA_Z"]) if pd.notna(last["CTA_Z"]) else 0.0
+    flow_ok_l    = bool((cta_z_val <= -1.75) or (last["VIX"] > last["VIX_BB_UP"]) or (last["VIX"] >= 35.0) or (last["SPY_VOL"] >= 1.5 * last["SPY_VOL_20"]))
 
     was_bear_l   = bool((((df["SPX"] / df["SPX"].rolling(252, min_periods=20).max() - 1.0) <= -0.15) | (df["VIX"] > 30.0)).tail(45).any())
     spx_ret_l    = bool((df["SPX"].tail(15) <= df["SPX"].rolling(60).min().shift(1).tail(15) * 1.02).any())
@@ -1274,8 +1266,6 @@ def render_dashboard():
         "Weekday Anomalies"
     ])
 
-    # Zero-offset markers (all pinned directly to SPX price line; overlap allowed)
-    # Format: (col_key, label, color, symbol, size, is_default)
     sig_styles = [
         ("Sig_Top_200D",       "🔴 200-DMA Reject (+Anti-QE)",   "#ff3b3b", "triangle-down", 12, True),
         ("Sig_Top_50VIX",      "🟠 50-DMA + VIX Floor",          "#ff9f1c", "triangle-down", 11, True),
@@ -1284,7 +1274,6 @@ def render_dashboard():
         ("Sig_VIX_Bottom_T1",  "💎 VIX Exhaustion T1 (Rare)",    "#00d2ff", "triangle-up",   12, True),
         ("Sig_Bot_3Way",       "🟢 3-Way Major Bottom",          "#00f5a0", "triangle-up",   13, True),
         ("Sig_Gen_Bottom",     "🟩 Generational Bottom",         "#22c55e", "diamond",       13, True),
-        # Optional Legacy Signals (available on BOTH Tab 1 and Tab 2 dropdowns)
         ("Sig_Top_Squeeze",    "⚪ [Legacy] Bear-Rally Squeeze", "#a855f7", "triangle-down", 10, False),
         ("Sig_VIX_Bottom_T2",  "⚪ [Legacy] VIX Exhaustion T2",  "#34d399", "triangle-up",   9,  False),
         ("Sig_Flow_Bounce",    "⚪ [Legacy] Flow & Vol Bounce",  "#facc15", "circle",        9,  False),
@@ -1347,12 +1336,18 @@ def render_dashboard():
 
         with st.expander("📖 Dashboard Key & Glossary (Plain-English Guide)", expanded=False):
             st.markdown("""
+            **Core Hybrid Signals**
             * **🔴 200-DMA Reject (+Anti-QE):** Fires when SPX rejects below its 200-DMA without a QE liquidity flood (`< +$75B`). Requires a declining 200-DMA historically, bypassed automatically on/after the `Oct 6, 2026` presumptive peak.
             * **🟠 50-DMA + VIX Floor:** Phase 2 bear-market workhorse. Fires when a rally below the 200-DMA rejects a declining 50-DMA while VIX hits a floor (`≤ 21` or 20-day low below its 50-DMA).
             * **🟣 VIX + Dyn. Epicenter:** Phase 2 sniper. Automatically detects the worst-performing SPDR sector over the last 60 days (`60d Epicenter`) and fires when SPX bounces `+2%` over 10 days while the epicenter lags (`< -1.5%`) into a VIX floor.
             * **🟡 Fed Liquidity Drain (10d):** Fires below the 200-DMA when Net Fed Liquidity drops `> 1.5%` over 10 days on a down day—gated by `RSI(14) > 45`.
             * **💎 VIX Exhaustion T1 / 🟢 3-Way Major Bottom:** Fast snapback (`VIX/3M ≥ 1.05` + `VRP ≥ 10` rollover) paired with major washout reversal (`VIX exhaustion` + `≥ 8%` below 50-DMA + `RSI14 < 30` hook).
             * **HY Credit OAS (+T+0 Est):** Extra yield junk-bond borrowers pay over Treasuries, plus a live `T+0` estimate via duration-adjusted `HYG`/`IEI` returns.
+
+            **Optional [Legacy] Signals** *(Available in Chart Dropdowns)*
+            * **⚪ [Legacy] Bear-Rally Squeeze (21d):** Short-term overbought fade (`RSI(5) ≥ 70` + `20d BB Z ≥ +1.05σ` + `VIX Z ≤ -0.70σ`). Best used only inside confirmed bear regimes.
+            * **⚪ [Legacy] VIX Exhaustion T2 (Freq):** Higher-frequency tactical bounce (`VIX/3M ≥ 1.01` + `VRP ≥ 6` + intraday `-3%` wick or first red VIX close).
+            * **⚪ [Legacy] Flow & Vol Bounce (5D):** Pure 3–5 day mean-reversion scalp targeting the 5-DMA (`-10%` DD or `VIX > 28`, extreme `RSI(2)`, `≥ 2x ATR` stretch below 20-DMA, and CTA/vol stress).
             """)
 
         with st.expander("Engine Criteria Breakdown", expanded=False):
@@ -1387,6 +1382,30 @@ def render_dashboard():
                     chk(vix_wick_val <= -5.0 or vix_red_l, f"T1 Trigger: Wick {vix_wick_val:.1f}% / Red VIX"),
                     chk(was_bear_l and spx_ret_l and vix_div_l, "Gen: Bear retest + VIX lower high"),
                     chk(rsi_div_l and master_pk_l, f"Gen: RSI div + {master_filter_name} peaking"),
+                ]))
+
+            st.markdown("---")
+            l1, l2, l3 = st.columns(3)
+            with l1:
+                st.markdown("**⚪ [Legacy] Bear-Rally Squeeze**")
+                st.markdown("\n".join([
+                    chk(last["RSI5"] >= 70.0, f"RSI(5) ≥ 70 ({last['RSI5']:.1f})"),
+                    chk(last["BB_Z"] >= 1.05, f"20d BB Z-Score ≥ +1.05σ ({last['BB_Z']:+.2f}σ)"),
+                    chk(last["VIX_Z"] <= -0.70, f"VIX 20d Z-Score ≤ -0.70σ ({last['VIX_Z']:+.2f}σ)"),
+                ]))
+            with l2:
+                st.markdown("**⚪ [Legacy] VIX Exhaustion T2**")
+                st.markdown("\n".join([
+                    chk(arm_t2_now or arm_t2_hist, f"T2 Armed (Ratio ≥1.01 & VRP ≥6): {vrp_val:+.1f}"),
+                    chk(vix_wick_val <= -3.0, f"Intraday VIX Wick ≤ -3% ({vix_wick_val:.1f}%)"),
+                    chk(vix_red_l, "First Red VIX Close Confirmation"),
+                ]))
+            with l3:
+                st.markdown("**⚪ [Legacy] Flow & Vol Bounce (5D)**")
+                st.markdown("\n".join([
+                    chk(flow_stress and flow_rsi2, f"Stress ({dd_peak_l:+.1f}%) + RSI(2) ({last['RSI2']:.1f})"),
+                    chk(flow_atr, f"≥ 2x ATR Stretch Below 20-DMA"),
+                    chk(flow_ok_l, f"CTA ({cta_z_val:+.2f}σ) / Vol / VIX BB Stress"),
                 ]))
 
     # ==========================================================================
@@ -1628,7 +1647,6 @@ def render_dashboard():
     # TAB 4: GOLD SECULAR BOTTOM (LAYER 1) + TACTICAL OVERLAY (LAYER 2)
     # ==========================================================================
     with t4:
-        # Vectorized daily Layer 1 Secular Score Series (for 45-day causal Armed Latch)
         tips_roll_s = ((df["DFII10"] < df["TIPS_SMA20"]) | (df["DFII10"] < df["TIPS_SMA50"])) & (
             (df["DFII10"].rolling(60).max() - df["DFII10"]) >= 0.15
         )
@@ -1684,7 +1702,6 @@ def render_dashboard():
             name="Secular_Score"
         )
 
-        # Latest scalar readings for Layer 1 Hero & 6-Pillar Table
         gold_conf       = int(secular_score_series.iloc[-1])
         gold_flush_veto = bool(flush_veto_s.iloc[-1])
         gp_internals    = bool(gp_intern_s.iloc[-1])
@@ -1740,11 +1757,13 @@ def render_dashboard():
         ])
         st.dataframe(gold_tbl, use_container_width=True, hide_index=True)
 
-        # Layer 2 Tactical Execution Overlay (directly below 6-pillar table)
+        # Layer 2 Tactical Execution Overlay (reusing GLD & GVZCLS from shared caches)
         gc_df = df[["GOLD_O", "GOLD_H", "GOLD_L", "GOLD"]].rename(
             columns={"GOLD_O": "Open", "GOLD_H": "High", "GOLD_L": "Low", "GOLD": "Close"}
         ).dropna()
-        render_gold_tactical_overlay(gc_df, secular_score_series, gsr_series=df["GSR"])
+        gld_df = df[["GLD", "GLD_VOL"]].rename(columns={"GLD": "Close", "GLD_VOL": "Volume"}).dropna()
+        gvz_s  = fred_cache.get("GVZCLS", pd.Series(dtype=float))
+        render_gold_tactical_overlay(gc_df, secular_score_series, gsr_series=df["GSR"], gld_df=gld_df, gvz_series=gvz_s)
 
         with st.expander("📖 Plain-English Guide to the 6 Gold Pillars", expanded=False):
             st.markdown("""
