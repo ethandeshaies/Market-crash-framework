@@ -1,18 +1,13 @@
-from concurrent.futures import ThreadPoolExecutor
 import streamlit as st
 import pandas as pd
 import numpy as np
 import yfinance as yf
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
-
+from shared_data import load_all_fred
 
 SECTORS = ["XLK", "XLF", "XLY", "XLE", "XLI", "XLV", "XLP", "XLU", "XLB"]
 PEAK_BYPASS_DATE = pd.Timestamp("2026-10-06")
-FRED_SERIES = [
-    "BAMLH0A0HYM2", "DFII10", "DGS10", "DGS2", "T10Y2Y",
-    "DFF", "WALCL", "WTREGEN", "RRPONTSYD", "GVZCLS"
-]
 
 # ==============================================================================
 # HELPERS
@@ -48,8 +43,6 @@ def align_ffill(series, target_index, limit=None):
     union_idx = target_index.union(s.index).sort_values()
     aligned = s.reindex(union_idx).ffill(limit=limit)
     return aligned.reindex(target_index)
-
-from shared_data import load_all_fred
 
 def calc_rsi(series, period=14):
     delta = series.diff()
@@ -107,11 +100,15 @@ def debounce(series, cooldown=10):
     return pd.Series(out, index=series.index)
 
 def compute_hybrid_signals(df, sector_df, combo_window=5, cooldown=10, epi_lookback=60):
-    """Computes the 5 core hybrid signals + zero-hindsight 60d dynamic epicenter."""
+    """Computes all core + Revision 2 validated signals, dynamic 60d epicenter, and synthetic McClellan."""
     d = df.copy()
     d["DMA50_slope"]  = d["SMA50"].diff(5)
     d["DMA200_slope"] = d["SMA200"].diff(10)
     d["VIX_DMA50"]    = d["VIX"].rolling(50).mean()
+
+    rng = (d["SPX_H"] - d["SPX_L"]).replace(0, np.nan)
+    d["Close_Pos"] = (d["SPX"] - d["SPX_L"]) / rng
+    d["Range_ATR"] = rng / d["ATR14"].replace(0, np.nan)
 
     if sector_df is not None and not sector_df.empty:
         sec_aligned = sector_df.reindex(d.index).ffill()
@@ -129,75 +126,135 @@ def compute_hybrid_signals(df, sector_df, combo_window=5, cooldown=10, epi_lookb
         vals_10d = rs_10d.values
         d["Dyn_Epi_RS10d"] = [vals_10d[i, c] if c != -1 else np.nan for i, c in enumerate(col_idx)]
         current_epi = worst_sec.dropna().iloc[-1] if worst_sec.notna().any() else "N/A"
+
+        # Synthetic McClellan Oscillator (EMA19 - EMA39 of Net Advancing SPDR Sectors)
+        sec_ret = sec_aligned[avail_secs].pct_change()
+        net_adv = (sec_ret > 0).sum(axis=1) - (sec_ret < 0).sum(axis=1)
+        d["Syn_NYMO"]   = net_adv.ewm(span=19, adjust=False).mean() - net_adv.ewm(span=39, adjust=False).mean()
+        d["Syn_NYMO_Z"] = (
+            (d["Syn_NYMO"] - d["Syn_NYMO"].rolling(252, min_periods=60).mean())
+            / d["Syn_NYMO"].rolling(252, min_periods=60).std().replace(0, np.nan)
+        )
     else:
         d["Dyn_Epicenter"] = "N/A"
         d["Dyn_Epi_RS10d"] = np.nan
+        d["Syn_NYMO"]      = np.nan
+        d["Syn_NYMO_Z"]    = np.nan
         current_epi = "N/A"
 
-    gate   = d["SPX"] < d["SMA200"]
-    up_day = d["SPX"] > d["SPX"].shift(1)
-    dn_day = d["SPX"] < d["SPX"].shift(1)
+    gate_200   = d["SPX"] < d["SMA200"]
+    dd_60      = d["SPX"] / d["SPX"].rolling(60).max() - 1.0
+    early_bear = (d["SPX"] < d["SMA50"]) & (d["DMA50_slope"] < 0) & ((dd_60 <= -0.04) | (d.index >= PEAK_BYPASS_DATE))
+    gate_bear  = gate_200 | early_bear
+
+    up_day     = d["SPX"] > d["SPX"].shift(1)
+    dn_day     = d["SPX"] < d["SPX"].shift(1)
+    vix_up     = d["VIX"] > d["VIX"].shift(1)
+    vix_dn     = d["VIX"] < d["VIX"].shift(1)
     anti_qe_ok = d["Liq_4w_B"].isna() | (d["Liq_4w_B"] < 75.0)
 
-    # 1. TOP: 200-DMA Reject (+Anti-QE) — slope<0 historically, bypassed on/after Oct 6, 2026
+    # 1. TOP: 200-DMA Reject (+Bull-Trap & Anti-QE)
     near_200 = (
         (d["SPX"].shift(1) >= d["SMA200"].shift(1) * 0.985)
         & (d["SPX"].shift(1) <= d["SMA200"].shift(1) * 1.020)
     )
     slope_200_ok = (d["DMA200_slope"] < 0) | (d.index >= PEAK_BYPASS_DATE)
-    t1_200 = gate & slope_200_ok & near_200 & dn_day & anti_qe_ok
+    t1_200_base = gate_200 & slope_200_ok & near_200 & dn_day & anti_qe_ok
+    t1_200_trap = (
+        slope_200_ok
+        & (d["SPX_H"] >= d["SMA200"] * 0.99)
+        & (d["SPX_H"] <= d["SMA200"] * 1.025)
+        & ((d["Close_Pos"] <= 0.30) | (d["SPX"] < d["SPX_O"]))
+        & vix_up
+        & anti_qe_ok
+    )
+    t1_200 = t1_200_base | t1_200_trap
 
-    # 2. TOP: 50-DMA + VIX Floor
+    # 2. TOP: 50-DMA + VIX Floor (with Early-Bear Gate)
     near_50 = (
         (d["SPX"].shift(1) >= d["SMA50"].shift(1) * 0.985)
         & (d["SPX"].shift(1) <= d["SMA50"].shift(1) * 1.020)
     )
-    dma50_rej = gate & (d["DMA50_slope"] < 0) & near_50 & dn_day
+    dma50_rej = gate_bear & (d["DMA50_slope"] < 0) & near_50 & dn_day
     vix_low = (
         (d["VIX"] <= 21.0)
         | ((d["VIX"] <= d["VIX"].rolling(20).min()) & (d["VIX"] < d["VIX_DMA50"]))
     )
-    vix_floor = gate & vix_low
+    vix_floor = gate_bear & vix_low
     r_50  = dma50_rej.rolling(combo_window).max().fillna(0).astype(bool)
     r_vix = vix_floor.rolling(combo_window).max().fillna(0).astype(bool)
     t2_50vix = r_50 & r_vix
 
-    # 3. TOP: VIX + Dynamic Epicenter
-    dyn_epi_exh = gate & (d["SPX"].pct_change(10, fill_method=None) > 0.02) & (d["Dyn_Epi_RS10d"] < -0.015)
+    # 3. TOP: VIX + Dynamic Epicenter (with Early-Bear Gate)
+    dyn_epi_exh = gate_bear & (d["SPX"].pct_change(10, fill_method=None) > 0.02) & (d["Dyn_Epi_RS10d"] < -0.015)
     r_epi = dyn_epi_exh.rolling(combo_window).max().fillna(0).astype(bool)
     t3_vixepi = r_vix & r_epi
 
     # 4. TOP: Fed Liquidity Drain (10d) — gated by RSI14 > 45
     if "Net_Liq_B" in d.columns:
-        t4_fed = gate & (d["Net_Liq_B"].pct_change(10, fill_method=None) < -0.015) & (d["RSI14"] > 45.0) & dn_day
+        t4_fed = gate_200 & (d["Net_Liq_B"].pct_change(10, fill_method=None) < -0.015) & (d["RSI14"] > 45.0) & dn_day
     else:
         t4_fed = pd.Series(False, index=d.index)
 
-    # 5. BOT: 3-Way Major Bottom (VIX + Stretch + RSI)
+    # 5. TOP (NEW): Bear-Market RSI(14) 50-Wall (9.96 PF)
+    t5_rsi50 = gate_bear & (d["RSI14"] >= 48.0) & (d["RSI14"] <= 55.0) & (d["RSI2"] >= 80.0) & (d["VIX_Ratio"] <= 0.92)
+
+    # 6. TOP (NEW): Quiet Complacency Top (2.27 PF)
+    t6_quiet = gate_bear & (d["RSI2"] >= 80.0) & (d["Range_ATR"] <= 0.70) & (d["VIX_Z"] <= -0.50)
+
+    # 7. TOP (NEW): Crisis / Vol-Crush Bounce Top (2.22 PF)
+    cb_arm = (gate_200 | (d["VIX_Z"] <= -1.40)) & (d["RSI2"] >= 75.0) & (d["VRP"] <= -3.0)
+    cb_armed = cb_arm.shift(1).rolling(2).max().fillna(0).astype(bool)
+    t7_crisis = cb_armed & dn_day
+
+    # 8. TOP (NEW, OPTIONAL): Synthetic McClellan Breadth Top (2.13 PF)
+    nymo_ob = d["Syn_NYMO_Z"].shift(1).rolling(3).max() >= 1.4
+    t8_mcclellan = gate_bear & nymo_ob & (d["Syn_NYMO"] < d["Syn_NYMO"].shift(1)) & dn_day
+
+    # 9. BOT (NEW): Panic Flush Turn v1 (2.01 PF)
+    panic_day = (
+        ((d["SMA20"] - d["SPX_L"]) >= (2.0 * d["ATR14"]))
+        & (d["VIX_Ratio"] >= 1.02)
+        & (d["VRP"] >= 6.0)
+    )
+    panic_armed = panic_day.shift(1).rolling(3).max().fillna(0).astype(bool)
+    b_panic = panic_armed & up_day & vix_dn
+
+    # 10. BOT: 3-Way Major Bottom v1 (2.48 PF)
     vix_high    = (d["VIX"].shift(1) >= d["VIX_DMA50"].shift(1) * 1.20) | (d["VIX"].shift(1) >= 30.0)
-    vix_exh     = gate & vix_high & (d["VIX"].pct_change(fill_method=None) < -0.04) & up_day
-    stretch_rev = gate & (d["SPX"].shift(1) < d["SMA50"].shift(1) * 0.92) & up_day
-    rsi_hook    = gate & (d["RSI14"].shift(1) < 30.0) & (d["RSI14"] > d["RSI14"].shift(1)) & up_day
+    vix_exh     = gate_200 & vix_high & (d["VIX"].pct_change(fill_method=None) < -0.04) & up_day
+    stretch_rev = gate_200 & (d["SPX"].shift(1) < d["SMA50"].shift(1) * 0.92) & up_day
+    rsi_hook    = gate_200 & (d["RSI14"].shift(1) < 30.0) & (d["RSI14"] > d["RSI14"].shift(1)) & up_day
 
     rb_vix = vix_exh.rolling(combo_window).max().fillna(0).astype(bool)
     rb_str = stretch_rev.rolling(combo_window).max().fillna(0).astype(bool)
     rb_rsi = rsi_hook.rolling(combo_window).max().fillna(0).astype(bool)
     b_3way = rb_vix & rb_str & rb_rsi
 
-    d["Sig_Top_200D"]     = debounce(t1_200, cooldown)
-    d["Sig_Top_50VIX"]    = debounce(t2_50vix, cooldown)
-    d["Sig_Top_VixEpi"]   = debounce(t3_vixepi, cooldown)
-    d["Sig_Top_LiqDrain"] = debounce(t4_fed, cooldown)
-    d["Sig_Bot_3Way"]     = debounce(b_3way, cooldown)
+    d["Sig_Top_200D"]         = debounce(t1_200, cooldown)
+    d["Sig_Top_50VIX"]        = debounce(t2_50vix, cooldown)
+    d["Sig_Top_VixEpi"]       = debounce(t3_vixepi, cooldown)
+    d["Sig_Top_LiqDrain"]     = debounce(t4_fed, cooldown)
+    d["Sig_Top_RSI50"]        = debounce(t5_rsi50, cooldown)
+    d["Sig_Top_Quiet"]        = debounce(t6_quiet, cooldown)
+    d["Sig_Top_CrisisBounce"] = debounce(t7_crisis, cooldown)
+    d["Sig_Top_McClellan"]    = debounce(t8_mcclellan, cooldown)
+    d["Sig_Bot_PanicTurn"]    = debounce(b_panic, cooldown)
+    d["Sig_Bot_3Way"]         = debounce(b_3way, cooldown)
 
-    d["_raw_vix_floor"]   = r_vix
-    d["_raw_50_rej"]      = r_50
-    d["_raw_epi_exh"]     = r_epi
-    d["_raw_3way_vix"]    = rb_vix
-    d["_raw_3way_str"]    = rb_str
-    d["_raw_3way_rsi"]    = rb_rsi
-    d["_slope_200_ok"]    = slope_200_ok
-    d["_near_200"]        = near_200
+    # Diagnostic flags for Criteria Breakdown readiness view
+    d["_gate_bear"]      = gate_bear
+    d["_raw_vix_floor"]  = r_vix
+    d["_raw_50_rej"]     = r_50
+    d["_raw_epi_exh"]    = r_epi
+    d["_raw_3way_vix"]   = rb_vix
+    d["_raw_3way_str"]   = rb_str
+    d["_raw_3way_rsi"]   = rb_rsi
+    d["_slope_200_ok"]   = slope_200_ok
+    d["_near_200"]       = near_200
+    d["_cb_armed"]       = cb_arm | cb_armed
+    d["_panic_armed"]    = panic_day | panic_armed
+    d["_nymo_ob"]        = nymo_ob.fillna(False)
     return d, current_epi
 
 def chk(flag, text):
@@ -627,10 +684,10 @@ def render_gold_tactical_overlay(gc_df: pd.DataFrame, secular_score_series: pd.S
     return res
 
 # ==============================================================================
-# 1. DATA LOADERS (DECOUPLED & PARALLELIZED)
+# 1. DATA LOADERS (DECOUPLED & PARALLELIZED VIA SHARED_DATA)
 # ==============================================================================
 @st.cache_data(ttl=3600, show_spinner=False)
-def load_sector_etfs(_cache_v=5):
+def load_sector_etfs(_cache_v=6):
     raw = yf.download(SECTORS, start="1999-01-01", auto_adjust=True, progress=False)
     close_df = raw["Close"] if "Close" in raw else raw
     frames = {}
@@ -642,7 +699,7 @@ def load_sector_etfs(_cache_v=5):
     return pd.concat(frames, axis=1).sort_index().ffill()
 
 @st.cache_data(ttl=86400, show_spinner=False)
-def load_nikkei_1990(_cache_v=5):
+def load_nikkei_1990(_cache_v=6):
     try:
         raw = yf.download("^N225", start="1989-12-28", end="1993-06-01", auto_adjust=False, progress=False)
         close_df = raw["Close"] if "Close" in raw else raw
@@ -651,7 +708,7 @@ def load_nikkei_1990(_cache_v=5):
         return pd.Series(dtype=float)
 
 @st.cache_data(ttl=120, show_spinner=False)
-def load_live_data(_cache_v=5):
+def load_live_data(_cache_v=6):
     tickers = [
         "^GSPC", "^VIX", "^VIX3M", "^VIX9D", "^VVIX", "^MOVE",
         "DX-Y.NYB", "GC=F", "SI=F", "GDX", "GLD", "HYG", "IEI", "TLT",
@@ -678,6 +735,11 @@ def load_live_data(_cache_v=5):
             df[col] = extract_series(raw[fld], "GC=F").reindex(df.index)
         else:
             df[col] = df["GOLD"]
+
+    if "Open" in raw and "^GSPC" in raw["Open"].columns:
+        df["SPX_O"] = extract_series(raw["Open"], "^GSPC").reindex(df.index)
+    else:
+        df["SPX_O"] = df["SPX"]
 
     if "High" in raw and "^GSPC" in raw["High"].columns:
         df["SPX_H"] = extract_series(raw["High"], "^GSPC").reindex(df.index)
@@ -816,7 +878,7 @@ def load_intraday_tape():
         return None
 
 @st.cache_data(ttl=86400, show_spinner=False)
-def load_historical_signals(_cache_v=5):
+def load_historical_signals(_cache_v=6):
     raw_spx = yf.download("^GSPC", start="1929-01-01", auto_adjust=False, progress=False)
     raw_mod = yf.download(
         ["^VIX", "^VIX3M", "DX-Y.NYB", "SPY"],
@@ -914,11 +976,15 @@ def load_historical_signals(_cache_v=5):
 
     h, _ = compute_hybrid_signals(h, sector_df, combo_window=5, cooldown=10, epi_lookback=60)
 
+    # VIX Exhaustion T1 (Upgraded with B1_VixWick branch)
     arm_vix_t1 = (h["VIX_Ratio"] >= 1.05) & (h["VRP"] >= 10.0)
-    raw_vix_t1 = (arm_vix_t1 & (h["VIX_WICK"] <= -5.0)) | (
-        arm_vix_t1.rolling(5).max().fillna(0).astype(bool) & (h["VIX_CHG"] < 0)
+    b1_wick    = (h["VIX_Ratio"] >= 1.10) & (h["VRP"] >= 8.0) & (h["VIX_WICK"] <= -8.0)
+    raw_vix_t1 = (
+        (arm_vix_t1 & (h["VIX_WICK"] <= -5.0))
+        | (arm_vix_t1.rolling(5).max().fillna(0).astype(bool) & (h["VIX_CHG"] < 0))
+        | b1_wick
     )
-    h["Sig_VIX_Bottom_T1"] = debounce(raw_vix_t1, 21)
+    h["Sig_VIX_Bottom_T1"] = debounce(raw_vix_t1, 15)
 
     dd_252      = h["SPX"] / h["SPX"].rolling(252, min_periods=20).max() - 1.0
     has_macro   = h["HY_OAS"].notna() & h["DXY"].notna()
@@ -976,18 +1042,18 @@ st.sidebar.checkbox("Enable What-If Simulator", value=False, key="sim_on")
 sim_enabled = st.session_state["sim_on"]
 st.sidebar.slider("Simulated SPX Move (%)", -15.0, 15.0, 0.0, 0.5, disabled=not sim_enabled, key="sim_spx_pct")
 st.sidebar.slider("Simulated Spot VIX", 10.0, 85.0, 22.0, 0.5, disabled=not sim_enabled, key="sim_vix_val")
-st.sidebar.caption("Live prices refresh every 2m; FRED macro caches for 4h.")
+st.sidebar.caption("Live prices refresh every 2m; shared FRED caches for 4h.")
 
 # ==============================================================================
 # 3. AUTO-REFRESHING LIVE DASHBOARD FRAGMENT
 # ==============================================================================
 @st.fragment(run_every="2m")
 def render_dashboard():
-    df_raw      = load_live_data(_cache_v=5).copy()
-    sector_df   = load_sector_etfs(_cache_v=5)
-    hist_df     = load_historical_signals(_cache_v=5)
-    nikkei_1990 = load_nikkei_1990(_cache_v=5)
-    fred_cache  = load_all_fred(_cache_v=5)
+    df_raw      = load_live_data(_cache_v=6).copy()
+    sector_df   = load_sector_etfs(_cache_v=6)
+    hist_df     = load_historical_signals(_cache_v=6)
+    nikkei_1990 = load_nikkei_1990(_cache_v=6)
+    fred_cache  = load_all_fred(_cache_v=6)
     tape        = load_intraday_tape()
 
     if len(df_raw) < 65:
@@ -1050,10 +1116,16 @@ def render_dashboard():
     liq_str     = f"{liq_4w_val:+,.0f}B" if pd.notna(liq_4w_val) else "N/A"
     liq_10d_pct = (df["Net_Liq_B"].pct_change(10).iloc[-1] * 100.0) if pd.notna(df["Net_Liq_B"].pct_change(10).iloc[-1]) else 0.0
 
+    # Live triggers
     top_200_trig    = bool(last["Sig_Top_200D"])
     top_50vix_trig  = bool(last["Sig_Top_50VIX"])
     top_vixepi_trig = bool(last["Sig_Top_VixEpi"])
     top_liq_trig    = bool(last["Sig_Top_LiqDrain"])
+    top_rsi50_trig  = bool(last["Sig_Top_RSI50"])
+    top_quiet_trig  = bool(last["Sig_Top_Quiet"])
+    top_crisis_trig = bool(last["Sig_Top_CrisisBounce"])
+    top_mcc_trig    = bool(last["Sig_Top_McClellan"])
+    bot_panic_trig  = bool(last["Sig_Bot_PanicTurn"])
     bot_3way_trig   = bool(last["Sig_Bot_3Way"])
 
     vrp_val      = float(last["VRP"]) if pd.notna(last["VRP"]) else np.nan
@@ -1061,9 +1133,10 @@ def render_dashboard():
     vix_red_l    = bool(last["VIX"] < prev["VIX"])
     arm_t1_hist  = ((df["VIX_Ratio"].tail(5) >= 1.05) & (df["VRP"].tail(5) >= 10.0)).any()
     arm_t1_now   = bool(pd.notna(last["VIX_Ratio"]) and pd.notna(vrp_val) and (last["VIX_Ratio"] >= 1.05) and (vrp_val >= 10.0))
-    vix_t1_trig  = bool((arm_t1_now and (vix_wick_val <= -5.0)) or ((arm_t1_hist or arm_t1_now) and vix_red_l))
+    b1_wick_now  = bool(pd.notna(last["VIX_Ratio"]) and pd.notna(vrp_val) and (last["VIX_Ratio"] >= 1.10) and (vrp_val >= 8.0) and (vix_wick_val <= -8.0))
+    vix_t1_trig  = bool((arm_t1_now and (vix_wick_val <= -5.0)) or ((arm_t1_hist or arm_t1_now) and vix_red_l) or b1_wick_now)
 
-    # Legacy signal live criteria (for Criteria Breakdown expander)
+    # Legacy signal live criteria
     arm_t2_hist  = ((df["VIX_Ratio"].tail(5) >= 1.01) & (df["VRP"].tail(5) >= 6.0)).any()
     arm_t2_now   = bool(pd.notna(last["VIX_Ratio"]) and pd.notna(vrp_val) and (last["VIX_Ratio"] >= 1.01) and (vrp_val >= 6.0))
     dd_peak_l    = (last["SPX"] / df["SPX"].tail(252).max() - 1.0) * 100.0
@@ -1159,23 +1232,51 @@ def render_dashboard():
     if top_200_trig:
         active_alerts.append({
             "side": "SHORT", "color": "#ff3b3b",
-            "title": "🔴 200-DMA REJECTION (+Anti-QE)",
-            "horizon": "21d Short | Anchor Breakdown",
-            "detail": f"Rejected under 200-DMA ({last['SMA200']:,.1f}) with Net Liq 4w Δ {liq_str}. 2x ATR Stop: {stop_short}"
+            "title": "🔴 200-DMA REJECTION / BULL-TRAP (+Anti-QE)",
+            "horizon": "21d Short | 100% Hist Win",
+            "detail": f"Rejected or failed poke at 200-DMA ({last['SMA200']:,.1f}) with Net Liq 4w Δ {liq_str}. 2x ATR Stop: {stop_short}"
+        })
+    if top_rsi50_trig:
+        active_alerts.append({
+            "side": "SHORT", "color": "#f43f5e",
+            "title": "🎯 RSI(14) 50-WALL SNIPER",
+            "horizon": "21d Short | 88.9% Win | 9.96 PF",
+            "detail": f"RSI(14) stalled at {last['RSI14']:.1f} (48–55) + RSI(2) {last['RSI2']:.1f} + VIX contango ({vix3m_rat:.2f}). 2x ATR Stop: {stop_short}"
         })
     if top_50vix_trig:
         active_alerts.append({
             "side": "SHORT", "color": "#ff9f1c",
             "title": "🟠 50-DMA + VIX FLOOR TOP",
-            "horizon": "Phase 2 Bear-Rally Workhorse",
-            "detail": f"Declining 50-DMA ({last['SMA50']:,.1f}) rejection + VIX floor ({spot_vix:.1f}) within 5d window. 2x ATR Stop: {stop_short}"
+            "horizon": "21d Short | 2.29 PF",
+            "detail": f"Declining 50-DMA ({last['SMA50']:,.1f}) rejection + VIX floor ({spot_vix:.1f}). 2x ATR Stop: {stop_short}"
         })
     if top_vixepi_trig:
         active_alerts.append({
             "side": "SHORT", "color": "#c77dff",
             "title": f"🟣 VIX + DYN. EPICENTER ({current_epi})",
-            "horizon": "Phase 2 Sniper Top",
+            "horizon": "21d Short | 2.35 PF",
             "detail": f"VIX floor + 10d SPX bounce while epicenter {current_epi} lags ({last['Dyn_Epi_RS10d']*100:+.1f}%). 2x ATR Stop: {stop_short}"
+        })
+    if top_quiet_trig:
+        active_alerts.append({
+            "side": "SHORT", "color": "#fb7185",
+            "title": "🩷 QUIET COMPLACENCY TOP",
+            "horizon": "21d Short | 2.27 PF",
+            "detail": f"RSI(2) {last['RSI2']:.1f} + compressed range ({last['Range_ATR']:.2f}x ATR) + VIX Z {last['VIX_Z']:+.2f}σ. 2x ATR Stop: {stop_short}"
+        })
+    if top_crisis_trig:
+        active_alerts.append({
+            "side": "SHORT", "color": "#e879f9",
+            "title": "⚡ CRISIS VOL-CRUSH BOUNCE TOP",
+            "horizon": "21d Short | 2.22 PF",
+            "detail": f"First red close after violent vol-crush bounce (VRP ≤ -3, RSI(2) ≥ 75). 2x ATR Stop: {stop_short}"
+        })
+    if top_mcc_trig:
+        active_alerts.append({
+            "side": "SHORT", "color": "#fb923c",
+            "title": "📊 McCLELLAN BREADTH TOP",
+            "horizon": "21d Short | 2.13 PF",
+            "detail": f"Synthetic sector McClellan Z rolled over from ≥+1.4σ on red close. 2x ATR Stop: {stop_short}"
         })
     if top_liq_trig:
         active_alerts.append({
@@ -1195,15 +1296,22 @@ def render_dashboard():
         active_alerts.append({
             "side": "LONG", "color": "#00f5a0",
             "title": "🟢 3-WAY MAJOR BOTTOM",
-            "horizon": "Major Washout Reversal",
+            "horizon": "21d Reversal | 2.48 PF",
             "detail": f"VIX exhaustion + ≥8% below 50-DMA + RSI(14) < 30 hook confirmed. 2x ATR Stop: {stop_long}"
+        })
+    if bot_panic_trig:
+        active_alerts.append({
+            "side": "LONG", "color": "#facc15",
+            "title": "⭐ PANIC FLUSH TURN",
+            "horizon": "21d Reversal | 77.8% Win | 2.01 PF",
+            "detail": f"First green SPX + red VIX after ≥2x ATR panic stretch with inverted VIX curve. 2x ATR Stop: {stop_long}"
         })
     if vix_t1_trig:
         active_alerts.append({
             "side": "LONG", "color": "#00d2ff",
             "title": "💎 VIX EXHAUSTION TIER 1 (RARE)",
-            "horizon": "21d Fast Snapback | 85.7% Win | 5.82 PF",
-            "detail": f"VIX/3M ≥ 1.05, VRP {vrp_val:+.1f} (≥10), Rollover/Wick confirmed. 2x ATR Stop: {stop_long}"
+            "horizon": "21d Fast Snapback | 100% Hist Win",
+            "detail": f"VIX/3M ≥ 1.05 (or ≥1.10 w/ -8% wick), VRP {vrp_val:+.1f}, Exhaustion confirmed. 2x ATR Stop: {stop_long}"
         })
 
     # ==========================================================================
@@ -1227,7 +1335,7 @@ def render_dashboard():
 
     r2c1, r2c2, r2c3 = st.columns(3)
     r2c1.metric("HY Credit OAS", f"{last['HY_OAS']:.2f}%", hy_nowcast_str, delta_color="off")
-    r2c2.metric("RSI(5) / Stretch", f"{last['RSI5']:.1f}", f"BB {last['BB_Z']:+.2f}σ | VIX {last['VIX_Z']:+.2f}σ", delta_color="off")
+    r2c2.metric("RSI(2) / RSI(14)", f"{last['RSI2']:.1f} / {last['RSI14']:.1f}", f"Range {last['Range_ATR']:.2f}x ATR | VIX Z {last['VIX_Z']:+.2f}σ", delta_color="off")
     r2c3.metric("Gold / GSR", f"${last['GOLD']:,.0f}", f"GSR {last['GSR']:.1f}", delta_color="off")
 
     dgs10_val = f"{last['DGS10']:.2f}%" if pd.notna(last["DGS10"]) else "N/A"
@@ -1247,17 +1355,24 @@ def render_dashboard():
         "Weekday Anomalies"
     ])
 
+    # Format: (col_key, label, color, symbol, size, is_default)
     sig_styles = [
-        ("Sig_Top_200D",       "🔴 200-DMA Reject (+Anti-QE)",   "#ff3b3b", "triangle-down", 12, True),
-        ("Sig_Top_50VIX",      "🟠 50-DMA + VIX Floor",          "#ff9f1c", "triangle-down", 11, True),
-        ("Sig_Top_VixEpi",     "🟣 VIX + Dyn. Epicenter",        "#c77dff", "triangle-down", 12, True),
-        ("Sig_Top_LiqDrain",   "🟡 Fed Liquidity Drain (10d)",   "#ffe66d", "triangle-down", 11, True),
-        ("Sig_VIX_Bottom_T1",  "💎 VIX Exhaustion T1 (Rare)",    "#00d2ff", "triangle-up",   12, True),
-        ("Sig_Bot_3Way",       "🟢 3-Way Major Bottom",          "#00f5a0", "triangle-up",   13, True),
-        ("Sig_Gen_Bottom",     "🟩 Generational Bottom",         "#22c55e", "diamond",       13, True),
-        ("Sig_Top_Squeeze",    "⚪ [Legacy] Bear-Rally Squeeze", "#a855f7", "triangle-down", 10, False),
-        ("Sig_VIX_Bottom_T2",  "⚪ [Legacy] VIX Exhaustion T2",  "#34d399", "triangle-up",   9,  False),
-        ("Sig_Flow_Bounce",    "⚪ [Legacy] Flow & Vol Bounce",  "#facc15", "circle",        9,  False),
+        ("Sig_Top_200D",         "🔴 200-DMA Reject / Trap",        "#ff3b3b", "triangle-down", 12, True),
+        ("Sig_Top_RSI50",        "🎯 RSI(14) 50-Wall Sniper",       "#f43f5e", "triangle-down", 12, True),
+        ("Sig_Top_50VIX",        "🟠 50-DMA + VIX Floor",           "#ff9f1c", "triangle-down", 11, True),
+        ("Sig_Top_VixEpi",       "🟣 VIX + Dyn. Epicenter",         "#c77dff", "triangle-down", 12, True),
+        ("Sig_Top_Quiet",        "🩷 Quiet Complacency Top",        "#fb7185", "triangle-down", 11, True),
+        ("Sig_Top_CrisisBounce", "⚡ Crisis Vol-Crush Top",         "#e879f9", "triangle-down", 11, True),
+        ("Sig_Top_LiqDrain",     "🟡 Fed Liquidity Drain (10d)",    "#ffe66d", "triangle-down", 11, True),
+        ("Sig_VIX_Bottom_T1",    "💎 VIX Exhaustion T1 (Rare)",     "#00d2ff", "triangle-up",   12, True),
+        ("Sig_Bot_PanicTurn",    "⭐ Panic Flush Turn",             "#facc15", "triangle-up",   12, True),
+        ("Sig_Bot_3Way",         "🟢 3-Way Major Bottom",           "#00f5a0", "triangle-up",   13, True),
+        ("Sig_Gen_Bottom",       "🟩 Generational Bottom",          "#22c55e", "diamond",       13, True),
+        # Toggleable Optional / Legacy Signals (OFF by default on graph)
+        ("Sig_Top_McClellan",    "📊 [Optional] McClellan Top",     "#fb923c", "triangle-down", 10, False),
+        ("Sig_Top_Squeeze",      "⚪ [Legacy] Bear-Rally Squeeze",  "#a855f7", "triangle-down", 10, False),
+        ("Sig_VIX_Bottom_T2",    "⚪ [Legacy] VIX Exhaustion T2",   "#34d399", "triangle-up",   9,  False),
+        ("Sig_Flow_Bounce",      "⚪ [Legacy] Flow & Vol Bounce",   "#eab308", "circle",        9,  False),
     ]
     sig_label_map = {x[0]: x[1] for x in sig_styles}
     default_core_sigs = [x[0] for x in sig_styles if x[5]]
@@ -1272,7 +1387,7 @@ def render_dashboard():
         if not active_alerts:
             epi_rs_str = f"{last['Dyn_Epi_RS10d']*100:+.1f}%" if pd.notna(last["Dyn_Epi_RS10d"]) else "N/A"
             st.info(
-                f"⚪ **STANDBY — NO ACTIVE CORE SIGNAL** | "
+                f"⚪ **STANDBY — NO ACTIVE SIGNAL** | "
                 f"60d Epicenter: **{current_epi}** (10d RS: `{epi_rs_str}`) | "
                 f"Master Bottom Filter ({master_filter_name}): **{master_filter_state}**"
             )
@@ -1282,7 +1397,7 @@ def render_dashboard():
             live_days = st.slider("Chart Window (Trading Days)", 90, 350, 200, 10)
         with c_sl2:
             live_sigs = st.multiselect(
-                "Displayed Signals (Includes [Legacy] Overlays)",
+                "Displayed Signals (Toggle Core, Optional & [Legacy] Overlays)",
                 [s[0] for s in sig_styles],
                 default=default_core_sigs,
                 format_func=lambda k: sig_label_map[k]
@@ -1308,7 +1423,7 @@ def render_dashboard():
 
         fig_live.add_trace(go.Scatter(x=sub_live.index, y=sub_live["RSI14"], name="RSI(14)", line=dict(color="#c77dff", width=1.5)), row=2, col=1)
         fig_live.add_hline(y=30, line_color="#00f5a0", line_dash="dot", line_width=1, row=2, col=1)
-        fig_live.add_hline(y=45, line_color="#ffe66d", line_dash="dot", line_width=1, row=2, col=1)
+        fig_live.add_hline(y=50, line_color="#f43f5e", line_dash="dot", line_width=1, row=2, col=1)
         fig_live.update_layout(
             height=540, template="plotly_dark", margin=dict(l=20, r=20, t=35, b=20),
             legend=dict(orientation="h", yanchor="bottom", y=1.03, xanchor="left", x=0)
@@ -1317,55 +1432,94 @@ def render_dashboard():
 
         with st.expander("📖 Dashboard Key & Glossary (Plain-English Guide)", expanded=False):
             st.markdown("""
-            **Core Hybrid Signals**
-            * **🔴 200-DMA Reject (+Anti-QE):** Fires when SPX rejects below its 200-DMA without a QE liquidity flood (`< +$75B`). Requires a declining 200-DMA historically, bypassed automatically on/after the `Oct 6, 2026` presumptive peak.
-            * **🟠 50-DMA + VIX Floor:** Phase 2 bear-market workhorse. Fires when a rally below the 200-DMA rejects a declining 50-DMA while VIX hits a floor (`≤ 21` or 20-day low below its 50-DMA).
-            * **🟣 VIX + Dyn. Epicenter:** Phase 2 sniper. Automatically detects the worst-performing SPDR sector over the last 60 days (`60d Epicenter`) and fires when SPX bounces `+2%` over 10 days while the epicenter lags (`< -1.5%`) into a VIX floor.
+            **Core Topping Signals (All >2.0 PF Historically)**
+            * **🔴 200-DMA Reject / Trap (+Anti-QE):** Fires when SPX rejects below its 200-DMA OR pokes into/above the 200-DMA and reverses into the bottom 30% of its daily range on a green VIX day without a QE flood (`< +$75B`).
+            * **🎯 RSI(14) 50-Wall Sniper (9.96 PF):** Elite bear-rally top. Fires inside the bear gate when `RSI(14)` stalls at the classic `48–55` bear-market ceiling while `RSI(2) ≥ 80` and VIX snaps back into contango (`VIX/3M ≤ 0.92`).
+            * **🟠 50-DMA + VIX Floor (2.29 PF):** Fires inside the bear gate (below 200-DMA or declining 50-DMA) when SPX rejects a declining 50-DMA while VIX hits a floor (`≤ 21` or 20-day low below its 50-DMA).
+            * **🟣 VIX + Dyn. Epicenter (2.35 PF):** Auto-detects the worst-performing SPDR sector over the last 60 days (`60d Epicenter`) and fires when SPX bounces `+2%` over 10 days while the epicenter lags (`< -1.5%`) into a VIX floor.
+            * **🩷 Quiet Complacency Top (2.27 PF):** Fires inside the bear gate when `RSI(2) ≥ 80` occurs on a compressed, quiet range bar (`≤ 0.70× ATR`) with VIX depressed (`VIX Z ≤ -0.50σ`).
+            * **⚡ Crisis Vol-Crush Top (2.22 PF):** Catches violent bear-market bounces where VIX gets crushed below 20-day realized vol (`VRP ≤ -3.0`) with `RSI(2) ≥ 75`, firing on the **first red SPX close**.
             * **🟡 Fed Liquidity Drain (10d):** Fires below the 200-DMA when Net Fed Liquidity drops `> 1.5%` over 10 days on a down day—gated by `RSI(14) > 45`.
-            * **💎 VIX Exhaustion T1 / 🟢 3-Way Major Bottom:** Fast snapback (`VIX/3M ≥ 1.05` + `VRP ≥ 10` rollover) paired with major washout reversal (`VIX exhaustion` + `≥ 8%` below 50-DMA + `RSI14 < 30` hook).
-            * **HY Credit OAS (+T+0 Est):** Extra yield junk-bond borrowers pay over Treasuries, plus a live `T+0` estimate via duration-adjusted `HYG`/`IEI` returns.
 
-            **Optional [Legacy] Signals** *(Available in Chart Dropdowns)*
-            * **⚪ [Legacy] Bear-Rally Squeeze (21d):** Short-term overbought fade (`RSI(5) ≥ 70` + `20d BB Z ≥ +1.05σ` + `VIX Z ≤ -0.70σ`). Best used only inside confirmed bear regimes.
-            * **⚪ [Legacy] VIX Exhaustion T2 (Freq):** Higher-frequency tactical bounce (`VIX/3M ≥ 1.01` + `VRP ≥ 6` + intraday `-3%` wick or first red VIX close).
-            * **⚪ [Legacy] Flow & Vol Bounce (5D):** Pure 3–5 day mean-reversion scalp targeting the 5-DMA (`-10%` DD or `VIX > 28`, extreme `RSI(2)`, `≥ 2x ATR` stretch below 20-DMA, and CTA/vol stress).
+            **Core Bottoming Signals (All >2.0 PF Historically)**
+            * **💎 VIX Exhaustion T1 (Rare):** Fires on `VIX/3M ≥ 1.05` + `VRP ≥ 10` rollover, OR an extreme-inversion climax wick (`VIX/3M ≥ 1.10` + `VRP ≥ 8` + `-8%` intraday VIX fade).
+            * **⭐ Panic Flush Turn (2.01 PF):** Armed by a real panic day (`≥ 2.0× ATR` below 20-DMA + `VIX/3M ≥ 1.02` + `VRP ≥ 6`), then fires on the **first green SPX + red VIX close**.
+            * **🟢 3-Way Major Bottom (2.48 PF):** Major washout reversal combining VIX exhaustion (`-4%` off spike), `≥ 8%` stretch below the 50-DMA, and an `RSI(14) < 30` hook.
+            * **🟩 Generational Bottom:** 60d+ cycle turn requiring bear-market retest, VIX & RSI(14) divergence, and a peaking macro filter (`HY OAS` or `DXY/2Y`).
+
+            **Optional & [Legacy] Signals** *(Off by default on chart — toggleable in dropdowns)*
+            * **📊 [Optional] McClellan Top (2.13 PF):** Orthogonal sector-breadth oscillator (`EMA19 − EMA39` of net advancing SPDR sectors). Fires inside the bear gate when breadth rolls over from `≥ +1.4σ` on a red SPX day.
+            * **⚪ [Legacy] Bear-Rally Squeeze:** Short-term overbought fade (`RSI(5) ≥ 70` + `20d BB Z ≥ +1.05σ` + `VIX Z ≤ -0.70σ`).
+            * **⚪ [Legacy] VIX Exhaustion T2:** Higher-frequency tactical bounce (`VIX/3M ≥ 1.01` + `VRP ≥ 6` + `-3%` VIX wick or first red VIX close).
+            * **⚪ [Legacy] Flow & Vol Bounce (5D):** Pure 3–5 day mean-reversion scalp targeting the 5-DMA (`-10%` DD or `VIX > 28`, extreme `RSI(2)`, `≥ 2× ATR` stretch below 20-DMA, and CTA/vol stress).
             """)
 
-        with st.expander("Engine Criteria Breakdown", expanded=False):
+        with st.expander("Engine Criteria Breakdown (Live Readiness & Arming Status)", expanded=False):
+            # Row 1: Core Tops
             k1, k2, k3, k4 = st.columns(4)
             with k1:
-                st.markdown("**🔴 200D Reject & 🟡 Liq Drain**")
+                st.markdown("**🔴 200D Reject / Trap & 🟡 Liq**")
                 st.markdown("\n".join([
                     chk(bool(last["SPX"] < last["SMA200"]), "Gate: SPX < 200-DMA"),
                     chk(bool(last["_slope_200_ok"]), "200D Slope < 0 (or ≥ Oct 6, 2026)"),
-                    chk(bool(last["_near_200"]), "Prior Close Near 200-DMA [-1.5%, +2%]"),
+                    chk(bool(last["_near_200"]) or (last["SPX_H"] >= last["SMA200"] * 0.99), "Near/Poking 200-DMA"),
                     chk(anti_qe_l, f"Anti-QE Veto (< +$75B): {liq_str}"),
                     chk(liq_10d_pct < -1.5 and last["RSI14"] > 45.0, f"Liq 10d {liq_10d_pct:+.1f}% & RSI14 {last['RSI14']:.1f}"),
                 ]))
             with k2:
+                st.markdown("**🎯 RSI 50-Wall & 🩷 Quiet Top**")
+                st.markdown("\n".join([
+                    chk(bool(last["_gate_bear"]), "Bear Gate (<200D or Declining 50D)"),
+                    chk(48.0 <= last["RSI14"] <= 55.0, f"RSI(14) 48–55 Wall ({last['RSI14']:.1f})"),
+                    chk(last["RSI2"] >= 80.0, f"RSI(2) ≥ 80 ({last['RSI2']:.1f})"),
+                    chk(pd.notna(vix3m_rat) and vix3m_rat <= 0.92, f"VIX Contango ≤ 0.92 ({vix3m_rat:.2f})"),
+                    chk(last["Range_ATR"] <= 0.70 and last["VIX_Z"] <= -0.50, f"Quiet: {last['Range_ATR']:.2f}x ATR | VIX Z {last['VIX_Z']:+.2f}σ"),
+                ]))
+            with k3:
                 st.markdown("**🟠 50D+VIX & 🟣 VIX+Epicenter**")
                 st.markdown("\n".join([
                     chk(bool(last["_raw_vix_floor"]), f"VIX Floor Armed (5d) | VIX {spot_vix:.1f}"),
                     chk(bool(last["_raw_50_rej"]), "Declining 50-DMA Reject Armed (5d)"),
                     chk(bool(last["_raw_epi_exh"]), f"Epicenter ({current_epi}) Exhaustion Armed (5d)"),
                 ]))
-            with k3:
+            with k4:
+                st.markdown("**⚡ Crisis Bounce & 📊 McClellan**")
+                st.markdown("\n".join([
+                    chk(bool(last["_cb_armed"]), f"Crisis Bounce Armed (VRP {vrp_val:+.1f} ≤ -3 & RSI2 ≥ 75)"),
+                    chk(bool(last["SPX"] < prev["SPX"]), "Red SPX Close Trigger"),
+                    chk(bool(last["_nymo_ob"]), f"McClellan Z ≥ +1.4σ ({last['Syn_NYMO_Z']:+.2f}σ)" if pd.notna(last["Syn_NYMO_Z"]) else "McClellan Z N/A"),
+                    chk(pd.notna(last["Syn_NYMO"]) and last["Syn_NYMO"] < prev["Syn_NYMO"], "McClellan Rolling Over"),
+                ]))
+
+            st.markdown("---")
+            # Row 2: Core Bottoms
+            b1, b2, b3 = st.columns(3)
+            with b1:
+                st.markdown("**💎 VIX T1 (+B1 Wick) & ⭐ PanicTurn**")
+                st.markdown("\n".join([
+                    chk(arm_t1_now or arm_t1_hist, f"T1 Armed (Ratio ≥1.05 & VRP ≥10): {vrp_val:+.1f}"),
+                    chk(b1_wick_now, f"B1 Wick (Ratio ≥1.10, VRP ≥8, Wick {vix_wick_val:.1f}%)"),
+                    chk(bool(last["_panic_armed"]), "PanicTurn Armed (≥2x ATR + Ratio ≥1.02 + VRP ≥6)"),
+                    chk(bool(last["SPX"] > prev["SPX"]) and vix_red_l, "Turn Trigger: Green SPX + Red VIX"),
+                ]))
+            with b2:
                 st.markdown("**🟢 3-Way Major Bottom**")
                 st.markdown("\n".join([
                     chk(bool(last["_raw_3way_vix"]), "VIX Exhaustion (-4% off spike) Armed"),
                     chk(bool(last["_raw_3way_str"]), "Stretch (< 92% of 50-DMA) + Up Day"),
                     chk(bool(last["_raw_3way_rsi"]), f"RSI(14) < 30 Hook ({last['RSI14']:.1f})"),
                 ]))
-            with k4:
-                st.markdown("**💎 VIX T1 & 🟩 Gen Bottom**")
+            with b3:
+                st.markdown("**🟩 Generational Bottom**")
                 st.markdown("\n".join([
-                    chk(arm_t1_now or arm_t1_hist, f"T1 Armed (Ratio ≥1.05 & VRP ≥10): {vrp_val:+.1f}"),
-                    chk(vix_wick_val <= -5.0 or vix_red_l, f"T1 Trigger: Wick {vix_wick_val:.1f}% / Red VIX"),
-                    chk(was_bear_l and spx_ret_l and vix_div_l, "Gen: Bear retest + VIX lower high"),
-                    chk(rsi_div_l and master_pk_l, f"Gen: RSI div + {master_filter_name} peaking"),
+                    chk(was_bear_l and spx_ret_l, "Bear Regime + 60d Low Retest"),
+                    chk(vix_div_l and rsi_div_l, "VIX Lower High + RSI(14) Divergence"),
+                    chk(master_pk_l, f"Master Filter ({master_filter_name}) Peaking"),
+                    chk(price_trn_l, "Price Turn (SPX > 10-DMA + Green Day)"),
                 ]))
 
             st.markdown("---")
+            # Row 3: Legacy Signals
             l1, l2, l3 = st.columns(3)
             with l1:
                 st.markdown("**⚪ [Legacy] Bear-Rally Squeeze**")
@@ -1385,7 +1539,7 @@ def render_dashboard():
                 st.markdown("**⚪ [Legacy] Flow & Vol Bounce (5D)**")
                 st.markdown("\n".join([
                     chk(flow_stress and flow_rsi2, f"Stress ({dd_peak_l:+.1f}%) + RSI(2) ({last['RSI2']:.1f})"),
-                    chk(flow_atr, f"≥ 2x ATR Stretch Below 20-DMA"),
+                    chk(flow_atr, "≥ 2x ATR Stretch Below 20-DMA"),
                     chk(flow_ok_l, f"CTA ({cta_z_val:+.2f}σ) / Vol / VIX BB Stress"),
                 ]))
 
@@ -1409,13 +1563,18 @@ def render_dashboard():
             bt_days = st.slider("Trading Days From Peak", 150, 650, 420, 20)
 
         score_meta = [
-            ("Sig_Top_200D",       "🔴 200-DMA Reject (+Anti-QE)", "21d Short",     True),
-            ("Sig_Top_50VIX",      "🟠 50-DMA + VIX Floor",        "21d Short",     True),
-            ("Sig_Top_VixEpi",     "🟣 VIX + Dyn. Epicenter",      "21d Short",     True),
-            ("Sig_Top_LiqDrain",   "🟡 Fed Liquidity Drain (10d)", "10d Short",     True),
-            ("Sig_VIX_Bottom_T1",  "💎 VIX Exhaustion T1 (Rare)",  "21d Snapback",  False),
-            ("Sig_Bot_3Way",       "🟢 3-Way Major Bottom",        "21d Reversal",  False),
-            ("Sig_Gen_Bottom",     "🟩 Generational Bottom",       "60d+ Turn",     False),
+            ("Sig_Top_200D",         "🔴 200-DMA Reject / Trap",     "21d Short",     True),
+            ("Sig_Top_RSI50",        "🎯 RSI(14) 50-Wall Sniper",    "21d Short",     True),
+            ("Sig_Top_50VIX",        "🟠 50-DMA + VIX Floor",        "21d Short",     True),
+            ("Sig_Top_VixEpi",       "🟣 VIX + Dyn. Epicenter",      "21d Short",     True),
+            ("Sig_Top_Quiet",        "🩷 Quiet Complacency Top",     "21d Short",     True),
+            ("Sig_Top_CrisisBounce", "⚡ Crisis Vol-Crush Top",      "21d Short",     True),
+            ("Sig_Top_McClellan",    "📊 [Optional] McClellan Top",  "21d Short",     True),
+            ("Sig_Top_LiqDrain",     "🟡 Fed Liquidity Drain (10d)", "10d Short",     True),
+            ("Sig_VIX_Bottom_T1",    "💎 VIX Exhaustion T1 (Rare)",  "21d Snapback",  False),
+            ("Sig_Bot_PanicTurn",    "⭐ Panic Flush Turn",          "21d Reversal",  False),
+            ("Sig_Bot_3Way",         "🟢 3-Way Major Bottom",        "21d Reversal",  False),
+            ("Sig_Gen_Bottom",       "🟩 Generational Bottom",       "60d+ Turn",     False),
         ]
         rows = []
         for k, lbl, horizon_lbl, is_top in score_meta:
@@ -1459,7 +1618,7 @@ def render_dashboard():
                 audit_c = st.selectbox("Cycle", bt_crises if bt_crises else ["2000–2002 Dot-Com"])
             with ac2:
                 audit_sigs = st.multiselect(
-                    "Signals to Plot (Includes [Legacy] Overlays)",
+                    "Signals to Plot (Toggle Core, Optional & [Legacy] Overlays)",
                     [s[0] for s in sig_styles],
                     default=default_core_sigs,
                     format_func=lambda k: sig_label_map[k]
@@ -1738,7 +1897,6 @@ def render_dashboard():
         ])
         st.dataframe(gold_tbl, use_container_width=True, hide_index=True)
 
-        # Layer 2 Tactical Execution Overlay (reusing GLD & GVZCLS from shared caches)
         gc_df = df[["GOLD_O", "GOLD_H", "GOLD_L", "GOLD"]].rename(
             columns={"GOLD_O": "Open", "GOLD_H": "High", "GOLD_L": "Low", "GOLD": "Close"}
         ).dropna()
