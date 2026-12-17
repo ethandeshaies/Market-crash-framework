@@ -1144,6 +1144,232 @@ def render_dashboard():
         cutoff = hist_df.index[-1] - pd.DateOffset(years=live_years)
         fig_live = build_spx_chart(hist_df.loc[hist_df.index >= cutoff], active_chart_signals, f"SPX Live Engine ({live_years}Y)", price_only=False)
         st.plotly_chart(fig_live, width="stretch", theme=None)
+        with st.expander("Engine Criteria Breakdown (Live Readiness & Arming Status)", expanded=False):
+            _chk = lambda flag, text: f"- {'✅' if flag else '⬜'} {text}"
+            _f = lambda val, fmt=".1f": f"{val:{fmt}}" if pd.notna(val) else "N/A"
+
+            bear_now   = bool(last["SPX"] < last["SMA200"])
+            dd_60_now  = float(last["SPX"] / df["SPX"].tail(60).max() - 1.0)
+            early_bear = bool((last["SPX"] < last["SMA50"]) and (last["DMA50_slope"] < 0) and ((dd_60_now <= -0.04) or (df.index[-1] >= PEAK_BYPASS_DATE)))
+            gate_bear  = bear_now or early_bear
+            red_now    = bool(last["SPX"] < prev["SPX"])
+            up_now     = bool(last["SPX"] > prev["SPX"])
+            vix_up_n   = bool(last["VIX"] > prev["VIX"])
+            vix_dn_n   = bool(last["VIX"] < prev["VIX"])
+
+            # Shared 3-way bottom clauses (used in both T1 Bot_3Way_RV22 and T3 Bot_3Way_LowRV)
+            c_vix_5d = bool(((df["VIX_Ratio"].shift(1) >= 1.02) & (df["VIX"].pct_change() < -0.03) & (df["SPX"] > df["SPX"].shift(1))).tail(5).any())
+            c_str_5d = bool(((df["SPX"].shift(1) < df["SMA50"].shift(1) * 0.95) & (df["SPX"] > df["SPX"].shift(1))).tail(5).any())
+            c_rsi_5d = bool(((df["RSI14"].shift(1) < 35.0) & (df["RSI14"] > df["RSI14"].shift(1)) & (df["SPX"] > df["SPX"].shift(1))).tail(5).any())
+
+            ct1, ct2, ct3 = st.tabs([
+                "Tier 1: Core Signals (7)",
+                "Tier 2: Secondary / Context (5)",
+                "Tier 3: Legacy / Audit (9)",
+            ])
+
+            # ------------------------------------------------------------------
+            # TIER 1 CORE SIGNALS
+            # ------------------------------------------------------------------
+            with ct1:
+                st.markdown("##### Tier 1 Tops (Short)")
+                k1, k2, k3 = st.columns(3)
+                with k1:
+                    slope_200_ok = bool((last["DMA200_slope"] < 0) or (df.index[-1] >= PEAK_BYPASS_DATE))
+                    near_200 = bool((last["SPX_H"] >= last["SMA200"] * 0.985) or (prev["SPX_H"] >= prev["SMA200"] * 0.985))
+                    st.markdown("**🔴 Top_200D**")
+                    st.markdown("\n".join([
+                        _chk(bear_now, f"Bear Regime: SPX < 200D ({_f(last['SMA200'], ',.0f')})"),
+                        _chk(slope_200_ok, "200D Falling (or ≥ Oct 6, 2026)"),
+                        _chk(near_200, "High Tested 200D (within 1.5%)"),
+                        _chk(anti_qe_l, f"Anti-QE (< +$75B): {liq_str}"),
+                        _chk(red_now, "Red Close Trigger"),
+                    ]))
+
+                    near_100 = bool((last["SPX_H"] >= last["SMA100"] * 0.985) or (prev["SPX_H"] >= prev["SMA100"] * 0.985))
+                    st.markdown("**🟠 Top_100D**")
+                    st.markdown("\n".join([
+                        _chk(bear_now and (last["DMA100_slope"] < 0), f"Bear + 100D Falling ({_f(last['SMA100'], ',.0f')})"),
+                        _chk(near_100, "High Tested 100D (within 1.5%)"),
+                        _chk(red_now and (last["SPX"] < last["SMA100"]), "Red Close < 100D"),
+                    ]))
+
+                with k2:
+                    has_av = pd.notna(last["AVWAP_ATH"])
+                    near_av = bool(has_av and ((last["SPX_H"] >= last["AVWAP_ATH"] * 0.985) or (prev["SPX_H"] >= prev["AVWAP_ATH"] * 0.985)))
+                    st.markdown("**♦️ Top_AVWAP_ATH**")
+                    st.markdown("\n".join([
+                        _chk(bear_now, "Bear Regime (< 200D)"),
+                        _chk(near_av, f"High Tested ATH-AVWAP ({_f(last['AVWAP_ATH'], ',.0f')})"),
+                        _chk(red_now and has_av and (last["SPX"] < last["AVWAP_ATH"]), "Red Close < ATH-AVWAP"),
+                    ]))
+
+                    st.markdown("**🎯 Top_RSI50**")
+                    st.markdown("\n".join([
+                        _chk(bear_now, "Bear Regime (< 200D)"),
+                        _chk(48.0 <= prev["RSI14"] <= 56.0, f"Prior RSI(14) in 48–56 ({_f(prev['RSI14'])})"),
+                        _chk((last["RSI14"] < prev["RSI14"]) and red_now, f"RSI Rolling Down ({_f(last['RSI14'])}) + Red"),
+                    ]))
+
+                with k3:
+                    near_50 = bool((last["SPX_H"] >= last["SMA50"] * 0.99) or (prev["SPX_H"] >= prev["SMA50"] * 0.99))
+                    st.markdown("**✖️ Top_50VIX**")
+                    st.markdown("\n".join([
+                        _chk(bear_now, "Bear Regime (< 200D)"),
+                        _chk(near_50, f"High Tested 50D ({_f(last['SMA50'], ',.0f')})"),
+                        _chk(red_now and (last["SPX"] < last["SMA50"]), "Red Close < 50D"),
+                        _chk(vix_up_n, f"VIX Up ({_f(last['VIX'])} vs {_f(prev['VIX'])})"),
+                    ]))
+
+                st.markdown("---")
+                st.markdown("##### Tier 1 Bottoms (Long)")
+                b1, b2 = st.columns(2)
+                with b1:
+                    arm_t1_5d = bool(((df["VIX_Ratio"].tail(5) >= 1.05) & (df["VRP"].tail(5) >= 10.0)).any())
+                    wick_t1   = bool(pd.notna(vix3m_rat) and pd.notna(vrp_val) and (vix3m_rat >= 1.10) and (vrp_val >= 8.0) and (vix_wick_val <= -8.0))
+                    st.markdown("**💎 Bot_VIX_T1**")
+                    st.markdown("\n".join([
+                        _chk(arm_t1_5d, f"Armed (5d): VIX/3M ≥ 1.05 ({_f(vix3m_rat, '.2f')}) & VRP ≥ 10 ({_f(vrp_val, '+.1f')})"),
+                        _chk(vix_dn_n or (vix_wick_val <= -5.0), f"Rollover: VIX Down or Wick ≤ -5% ({_f(vix_wick_val)}%)"),
+                        _chk(wick_t1, "Alt Climax: Ratio ≥ 1.10 & VRP ≥ 8 & Wick ≤ -8%"),
+                    ]))
+                with b2:
+                    st.markdown("**🟢 Bot_3Way_RV22**")
+                    st.markdown("\n".join([
+                        _chk(last["RV20"] >= 22.0, f"Vol Gate: RV20 ≥ 22% ({_f(last['RV20'])}%)"),
+                        _chk(c_vix_5d, "VIX Rollover (-3% + Green SPX, 5d)"),
+                        _chk(c_str_5d, "Stretch (< 95% of 50D + Green SPX, 5d)"),
+                        _chk(c_rsi_5d, f"RSI(14) < 35 Hook ({_f(last['RSI14'])}, 5d)"),
+                    ]))
+
+            # ------------------------------------------------------------------
+            # TIER 2 SECONDARY / CONTEXT SIGNALS
+            # ------------------------------------------------------------------
+            with ct2:
+                s1, s2, s3 = st.columns(3)
+                with s1:
+                    st.markdown("**💠 Bot_AirPkt**")
+                    st.markdown("\n".join([
+                        _chk(bool(last["Bot_VIX_T1"]) or bool(last["Bot_3Way_RV22"]), "Core Bottom Fired (T1 or 3Way)"),
+                        _chk(bool(last["Air_Pocket_Active"]), f"Dist vs ATH-AVWAP ≤ -8% ({_f(last['Dist_AVWAP'], '+.1f')}%)"),
+                    ]))
+
+                    mid_now = (last["SPX_H"] + last["SPX_L"]) / 2.0
+                    has_200w = pd.notna(last["SMA200W"])
+                    st.markdown("**🔵 Bot_200W_Floor**")
+                    st.markdown("\n".join([
+                        _chk(has_200w and (last["SPX_L"] <= last["SMA200W"] * 1.015), f"Low Tested 200W-SMA ({_f(last['SMA200W'], ',.0f')})"),
+                        _chk(up_now and (last["SPX"] >= mid_now), "Green Close ≥ Intraday Midpoint"),
+                    ]))
+
+                with s2:
+                    dd_252_s = df["SPX"] / df["SPX"].rolling(252, min_periods=20).max() - 1.0
+                    was_bear = bool(((dd_252_s <= -0.15) | (df["VIX"] > 30.0)).tail(45).any())
+                    retest_60 = bool((df["SPX"].tail(15) <= df["SPX"].rolling(60).min().shift(1).tail(15) * 1.02).any())
+                    vix_div_g = bool((last["VIX"] < df["VIX"].tail(60).max() * 0.90) and (df["VIX"].tail(60).max() >= 25.0))
+                    rsi_div_g = bool(last["RSI14"] > (df["RSI14"].tail(60).min() + 4.0))
+                    cred_pk_g = bool(pd.notna(last["HY_OAS"]) and (last["HY_OAS"] < last["HY_SMA20"]) and (last["HY_OAS"] <= df["HY_OAS"].tail(45).max() * 0.92))
+                    rate_pk_g = bool(
+                        (pd.notna(last["DXY"]) and (last["DXY"] < last["DXY_SMA20"]) and (last["DXY"] <= df["DXY"].tail(35).max() * 0.985)) or
+                        (pd.notna(last["DGS2"]) and (last["DGS2"] < last["DGS2_SMA20"]) and (last["DGS2"] <= df["DGS2"].tail(35).max() - 0.20))
+                    )
+                    master_pk_g = cred_pk_g if is_credit_shock_live else rate_pk_g
+                    st.markdown("**🟩 Sig_Gen_Bottom**")
+                    st.markdown("\n".join([
+                        _chk(was_bear and retest_60, "Bear 45d + 60d Low Retest"),
+                        _chk(vix_div_g and rsi_div_g, "VIX Lower High + RSI(14) Div"),
+                        _chk(master_pk_g, f"Master Filter ({'HY OAS' if is_credit_shock_live else 'DXY/2Y'}) Peaking"),
+                        _chk((last["SPX"] > last["SMA10"]) and up_now, "SPX > 10D + Green Close"),
+                    ]))
+
+                with s3:
+                    vix_floor_5d = bool((gate_bear and ((df["VIX"] <= 21.0) | ((df["VIX"] <= df["VIX"].rolling(20).min()) & (df["VIX"] < df["VIX_DMA50"]))).tail(5).any()))
+                    epi_exh_5d = bool(((df["SPX"].pct_change(10) > 0.02) & (df["Dyn_Epi_RS10d"] < -0.015)).tail(5).any())
+                    st.markdown(f"**🟣 Sig_Top_VixEpi ({current_epi})**")
+                    st.markdown("\n".join([
+                        _chk(gate_bear, "Bear Gate (< 200D or Declining 50D)"),
+                        _chk(vix_floor_5d, f"VIX Floor Armed 5d (VIX {_f(spot_vix)})"),
+                        _chk(epi_exh_5d, f"SPX 10d > +2% & {current_epi} RS < -1.5% ({_f(last['Dyn_Epi_RS10d']*100 if pd.notna(last['Dyn_Epi_RS10d']) else np.nan, '+.1f')}%)"),
+                    ]))
+
+                    liq_10d = df["Net_Liq_B"].pct_change(10).iloc[-1] * 100.0
+                    st.markdown("**🟡 Sig_Top_LiqDrain**")
+                    st.markdown("\n".join([
+                        _chk(bear_now, "Bear Regime (< 200D)"),
+                        _chk(pd.notna(liq_10d) and (liq_10d < -1.5), f"Net Liq 10d Δ < -1.5% ({_f(liq_10d, '+.1f')}%)"),
+                        _chk((last["RSI14"] > 45.0) and red_now, f"RSI(14) > 45 ({_f(last['RSI14'])}) + Red"),
+                    ]))
+
+            # ------------------------------------------------------------------
+            # TIER 3 LEGACY / AUDIT SIGNALS
+            # ------------------------------------------------------------------
+            with ct3:
+                l1, l2, l3 = st.columns(3)
+                with l1:
+                    st.markdown("**⚪ Bot_3Way_LowRV**")
+                    st.markdown("\n".join([
+                        _chk(last["RV20"] < 22.0, f"Low Vol: RV20 < 22% ({_f(last['RV20'])}%)"),
+                        _chk(c_vix_5d and c_str_5d and c_rsi_5d, "All 3 Confluence Clauses Met (5d)"),
+                    ]))
+
+                    near_50_l = bool((last["SPX_H"] >= last["SMA50"] * 0.99) or (prev["SPX_H"] >= prev["SMA50"] * 0.99))
+                    st.markdown("**⚪ Top_50D_Raw**")
+                    st.markdown("\n".join([
+                        _chk(bear_now, "Bear Regime (< 200D)"),
+                        _chk(near_50_l and red_now and (last["SPX"] < last["SMA50"]), "Tested 50D + Red Close < 50D"),
+                    ]))
+
+                    st.markdown("**⚪ Sig_Top_Quiet**")
+                    st.markdown("\n".join([
+                        _chk(gate_bear, "Bear Gate"),
+                        _chk(last["RSI2"] >= 80.0, f"RSI(2) ≥ 80 ({_f(last['RSI2'])})"),
+                        _chk((last["Range_ATR"] <= 0.70) and (last["VIX_Z"] <= -0.50), f"Range {_f(last['Range_ATR'], '.2f')}x ATR & VIX Z {_f(last['VIX_Z'], '+.2f')}σ"),
+                    ]))
+
+                with l2:
+                    cb_armed_2d = bool((((df["SPX"] < df["SMA200"]) | (df["VIX_Z"] <= -1.40)) & (df["RSI2"] >= 75.0) & (df["VRP"] <= -3.0)).shift(1).tail(2).any())
+                    st.markdown("**⚪ Sig_Top_CrisisBounce**")
+                    st.markdown("\n".join([
+                        _chk(cb_armed_2d, f"Prior 2d: RSI(2) ≥ 75 & VRP ≤ -3 ({_f(vrp_val, '+.1f')})"),
+                        _chk(red_now, "Red Close Trigger"),
+                    ]))
+
+                    nymo_ob_3d = bool((df["Syn_NYMO_Z"].shift(1).tail(3) >= 1.4).any())
+                    st.markdown("**⚪ Sig_Top_McClellan**")
+                    st.markdown("\n".join([
+                        _chk(gate_bear, "Bear Gate"),
+                        _chk(nymo_ob_3d, f"Prior 3d NYMO Z ≥ +1.4σ ({_f(last['Syn_NYMO_Z'], '+.2f')}σ)"),
+                        _chk(pd.notna(last["Syn_NYMO"]) and (last["Syn_NYMO"] < prev["Syn_NYMO"]) and red_now, "NYMO Turning Down + Red"),
+                    ]))
+
+                    panic_3d = bool((((df["SMA20"] - df["SPX_L"]) >= (2.0 * df["ATR14"])) & (df["VIX_Ratio"] >= 1.02) & (df["VRP"] >= 6.0)).shift(1).tail(3).any())
+                    st.markdown("**⚪ Sig_Bot_PanicTurn**")
+                    st.markdown("\n".join([
+                        _chk(panic_3d, "Prior 3d: ≥2x ATR Stretch + Ratio ≥1.02 + VRP ≥6"),
+                        _chk(up_now and vix_dn_n, "Green SPX + Red VIX"),
+                    ]))
+
+                with l3:
+                    st.markdown("**⚪ Sig_Top_Squeeze**")
+                    st.markdown("\n".join([
+                        _chk(last["RSI5"] >= 70.0, f"RSI(5) ≥ 70 ({_f(last['RSI5'])})"),
+                        _chk((last["BB_Z"] >= 1.05) and (last["VIX_Z"] <= -0.70), f"BB Z {_f(last['BB_Z'], '+.2f')}σ & VIX Z {_f(last['VIX_Z'], '+.2f')}σ"),
+                    ]))
+
+                    arm_t2_5d = bool(((df["VIX_Ratio"].tail(5) >= 1.01) & (df["VRP"].tail(5) >= 6.0)).any())
+                    st.markdown("**⚪ Sig_VIX_Bottom_T2**")
+                    st.markdown("\n".join([
+                        _chk(arm_t2_5d, f"Armed 5d: Ratio ≥ 1.01 ({_f(vix3m_rat, '.2f')}) & VRP ≥ 6"),
+                        _chk(vix_dn_n or (vix_wick_val <= -3.0), f"VIX Down or Wick ≤ -3% ({_f(vix_wick_val)}%)"),
+                    ]))
+
+                    dd_252_now = float(last["SPX"] / df["SPX"].tail(252).max() - 1.0)
+                    st.markdown("**⚪ Sig_Flow_Bounce**")
+                    st.markdown("\n".join([
+                        _chk((dd_252_now <= -0.10) or (last["VIX"] > 28.0), f"Stress: DD {_f(dd_252_now*100)}% or VIX > 28"),
+                        _chk(((last["RSI2"] < 5.0) and (prev["RSI2"] < 10.0)) or (last["RSI2"] < 2.5), f"Extreme RSI(2) ({_f(last['RSI2'])})"),
+                        _chk((last["SMA20"] - last["SPX"]) >= (2.0 * last["ATR14"]), "≥ 2x ATR Below 20-DMA"),
+                    ]))
 
     # ==========================================================================
     # TAB 2: HISTORICAL ANALOGS (US + 1990 JAPAN, 2015 & 2021-24 CHINA)
