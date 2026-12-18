@@ -644,7 +644,7 @@ def load_price_only_analog(ticker: str, start_date: str, end_date: str, _cache_v
 def load_live_data(_cache_v=8):
     tickers = [
         "^GSPC", "^VIX", "^VIX3M", "^VIX9D", "^VVIX", "^MOVE",
-        "DX-Y.NYB", "GC=F", "SI=F", "GDX", "GLD", "HYG", "IEI", "TLT",
+        "DX-Y.NYB", "GC=F", "SI=F", "GDX", "GLD", "HYG", "IEI", "TLT", "^TNX",
         "SPY", "IVE", "IVW"
     ]
     raw = yf.download(tickers, period="2y", auto_adjust=False, progress=False)
@@ -656,7 +656,7 @@ def load_live_data(_cache_v=8):
     df = pd.DataFrame(index=spx_c.index)
     col_map = {
         "^GSPC": "SPX", "^VIX": "VIX", "^VIX3M": "VIX3M", "^VIX9D": "VIX9D",
-        "^VVIX": "VVIX", "^MOVE": "MOVE", "DX-Y.NYB": "DXY",
+        "^VVIX": "VVIX", "^MOVE": "MOVE", "^TNX": "TNX", "DX-Y.NYB": "DXY",
         "GC=F": "GOLD", "SI=F": "SILVER", "GDX": "GDX", "GLD": "GLD",
         "HYG": "HYG", "IEI": "IEI", "TLT": "TLT", "SPY": "SPY",
         "IVE": "IVE", "IVW": "IVW"
@@ -691,7 +691,10 @@ def load_live_data(_cache_v=8):
     hy_raw = df["HY_OAS_RAW"].copy()
     df = df.ffill().dropna(subset=["SPX", "VIX"])
     df["HY_OAS_RAW"] = hy_raw.reindex(df.index)
-
+    
+    if "TNX" in df.columns and df["TNX"].notna().any():
+        df["DGS10"] = df["TNX"].combine_first(df["DGS10"])
+        
     df["T10Y2Y"]        = df["T10Y2Y"].fillna(df["DGS10"] - df["DGS2"])
     df["DGS10_CHG_BP"]  = df["DGS10"].diff() * 100.0
     df["T10Y2Y_CHG_BP"] = df["T10Y2Y"].diff() * 100.0
@@ -783,7 +786,7 @@ def load_intraday_tape():
     except Exception:
         return None
 
-@st.cache_data(ttl=86400, show_spinner=False)
+@st.cache_data(ttl=3600, show_spinner=False)
 def load_historical_signals(_cache_v=8):
     raw_spx = yf.download("^GSPC", start="1929-01-01", auto_adjust=False, progress=False)
     raw_mod = yf.download(["^VIX", "^VIX3M", "^VVIX", "DX-Y.NYB", "SPY"], start="1990-01-01", auto_adjust=False, progress=False)
@@ -1150,8 +1153,13 @@ def render_dashboard():
     # ==========================================================================
     with t1:
         live_years = st.slider("Live Chart Window (Years)", min_value=1, max_value=10, value=2)
-        cutoff = hist_df.index[-1] - pd.DateOffset(years=live_years)
-        fig_live = build_spx_chart(hist_df.loc[hist_df.index >= cutoff], active_chart_signals, f"SPX Live Engine ({live_years}Y)", price_only=False)
+        if live_years <= 2:
+            chart_df = df.copy()
+        else:
+            cutoff = df.index[-1] - pd.DateOffset(years=live_years)
+            hist_slice = hist_df.loc[(hist_df.index >= cutoff) & (hist_df.index < df.index[0])]
+            chart_df = pd.concat([hist_slice, df], axis=0)
+        fig_live = build_spx_chart(chart_df, active_chart_signals, f"SPX Live Engine ({live_years}Y)", price_only=False)
         st.plotly_chart(fig_live, width="stretch", theme=None)
 
         with st.expander("Engine Criteria Breakdown (Live Readiness & Arming Status)", expanded=False):
