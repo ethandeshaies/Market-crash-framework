@@ -155,4 +155,60 @@ def render_epicenter_overlay():
         if plot_ratio else ("Normalized Price & Moving Averages",)
     )
 
-    fig
+    fig = make_subplots(rows=rows, cols=1, shared_xaxes=True, vertical_spacing=0.08, row_heights=row_heights, subplot_titles=titles)
+
+    series_cfg = [
+        (broad_ticker, f"{broad_ticker} (Broad)", "#3b82f6", show_broad),
+        (epi_ticker, f"{epi_ticker} (Epicenter)", "#f97316", bool(epi_ticker and show_epi and epi_ticker in df.columns)),
+        (eq_ticker, eq_label, "#22c55e", bool(eq_ticker and show_eq and eq_ticker in df.columns)),
+    ]
+
+    for tk, name, color, enabled in series_cfg:
+        if not enabled or tk not in df.columns:
+            continue
+        s = df[tk].dropna()
+        if s.empty:
+            continue
+        if y_mode == "Indexed (Start = 100)":
+            base = float(s.iloc[0])
+            y_px   = (df[tk] / base) * 100.0
+            y_fast = (df[f"{tk}_FAST"] / base) * 100.0
+            y_slow = (df[f"{tk}_SLOW"] / base) * 100.0
+        else:
+            peak   = df[tk].cummax()
+            y_px   = (df[tk] / peak - 1.0) * 100.0
+            y_fast = (df[f"{tk}_FAST"] / peak - 1.0) * 100.0
+            y_slow = (df[f"{tk}_SLOW"] / peak - 1.0) * 100.0
+
+        fig.add_trace(go.Scatter(x=df.index, y=y_px, name=name, line=dict(color=color, width=1.8)), row=1, col=1)
+        if show_fast:
+            fig.add_trace(go.Scatter(x=df.index, y=y_fast, name=f"{tk} {fast_ma} DMA", line=dict(color=color, width=1.0, dash="dash"), opacity=0.7), row=1, col=1)
+        if show_slow:
+            fig.add_trace(go.Scatter(x=df.index, y=y_slow, name=f"{tk} {slow_ma} DMA", line=dict(color=color, width=1.1, dash="dot"), opacity=0.75), row=1, col=1)
+
+    if plot_ratio:
+        if epi_ticker and show_epi and epi_ticker in df.columns:
+            epi_rat = (df[epi_ticker] / df[broad_ticker]).dropna()
+            if not epi_rat.empty:
+                epi_rat = (epi_rat / epi_rat.iloc[0]) * 100.0
+                fig.add_trace(go.Scatter(x=epi_rat.index, y=epi_rat, name=f"{epi_ticker} / {broad_ticker}", line=dict(color="#f97316", width=1.6)), row=2, col=1)
+
+        if eq_ticker and show_eq and eq_ticker in df.columns:
+            eq_rat = (df[eq_ticker] / df[broad_ticker]).dropna()
+            if not eq_rat.empty:
+                eq_rat = (eq_rat / eq_rat.iloc[0]) * 100.0
+                fig.add_trace(go.Scatter(x=eq_rat.index, y=eq_rat, name=f"{eq_ticker} / {broad_ticker}", line=dict(color="#22c55e", width=1.6)), row=2, col=1)
+
+        fig.add_hline(y=100, line_dash="dash", line_color="#9ca3af", line_width=1, row=2, col=1)
+
+    fig.update_layout(
+        template="plotly_dark",
+        height=640 if plot_ratio else 480,
+        margin=dict(l=20, r=20, t=40, b=20),
+        hovermode="x unified",
+        legend=dict(orientation="h", yanchor="bottom", y=1.03, x=0.5, xanchor="center"),
+    )
+    fig.update_yaxes(title_text="Index (100)" if y_mode == "Indexed (Start = 100)" else "Drawdown (%)", row=1, col=1)
+    st.plotly_chart(fig, width="stretch", theme=None)
+
+render_epicenter_overlay()
