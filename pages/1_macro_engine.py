@@ -1545,7 +1545,12 @@ def render_dashboard():
             st.caption("Filtered to SPX peak-to-trough bear windows: `2000-03-24→2002-10-09`, `2007-10-09→2009-03-09`, `2020-02-19→2020-03-23`, `2022-01-03→2022-10-12`.")
 
         trigs = df_audit[df_audit[audit_sig].fillna(False)].copy()
-        trigs["Trade_Ret_%"] = sgn * trigs[f"Ret_{h}d"]
+        ret_col = f"Ret_{h}d"
+        if ret_col in hist_df.columns:
+            fwd_ret = hist_df[ret_col]
+        else:
+            fwd_ret = (hist_df["SPX_O"].shift(-(h + 1)) / hist_df["SPX_O"].shift(-1) - 1.0) * 100.0 - COST_BPS
+        trigs["Trade_Ret_%"] = sgn * fwd_ret.reindex(trigs.index)
 
         stats = summarize_returns(trigs["Trade_Ret_%"].dropna())
         m1, m2, m3, m4, m5 = st.columns(5)
