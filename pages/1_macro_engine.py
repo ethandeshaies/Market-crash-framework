@@ -60,19 +60,26 @@ SIGNAL_REGISTRY = {
         "summary": "All-weather options-plumbing bottom: VIX/VIX3M inversion + VRP flush rollover.",
         "rules": "(VIX/VIX3M >= 1.05 & VRP >= 10) + (VIX_WICK <= -5% or 5d Armed + VIX down), OR (VIX/VIX3M >= 1.10 & VRP >= 8 & VIX_WICK <= -8%)."
     },
+    "Bot_AirPkt": {
+        "tier": 1, "side": "LONG", "hold": 21, "default_on": True, "requires_vix": True,
+        "color": "#06B6D4", "symbol": "star-diamond", "size": 13,
+        "label": "💠 [T1] VIX/RSI Bottom + Air Pocket",
+        "summary": "Core VIX or RSI(14) washout firing deep inside the ATH-AVWAP Air Pocket (<= -8%). #1 bear-market long (2.87 PF at 21d).",
+        "rules": "(Bot_VIX_T1 or Bot_RSI14_Turn) AND (SPX / ATH-AVWAP - 1) <= -8.0%."
+    },
+    "Sig_Gen_Bottom": {
+        "tier": 1, "side": "LONG", "hold": 42, "default_on": True, "requires_vix": True,
+        "color": "#22C55E", "symbol": "diamond", "size": 13,
+        "label": "🟩 [T1] Generational Bottom",
+        "summary": "Rare cycle-turn milestone requiring bear retest, VIX & RSI(14) divergence, and peaking macro filter (HY OAS or DXY/2Y).",
+        "rules": "Bear 45d + 60d low retest + VIX/RSI divergence + shock-matched macro peak + SPX > SMA10 green day (30d cooldown)."
+    },
     "Bot_Flow_VRP6": {
         "tier": 1, "side": "LONG", "hold": 21, "default_on": True, "requires_vix": True,
         "color": "#14B8A6", "symbol": "triangle-up", "size": 12,
         "label": "⚡ [T1] Flow & Vol Bounce (VRP>=6)",
         "summary": "Oversold RSI(2) + 2x ATR stretch gated by VRP >= 6 (3.00 PF 21d / 4.39 PF 5-DMA since 1990).",
         "rules": "(DD <= -10% or VIX > 28) & Extreme RSI(2) & (SMA20 - Close >= 2*ATR14) & (VRP >= 6.0) (10d cooldown)."
-    },
-    "Bot_RSI14_Turn": {
-        "tier": 1, "side": "LONG", "hold": 42, "default_on": True, "requires_vix": True,
-        "color": "#059669", "symbol": "star", "size": 13,
-        "label": "🟢 [T1] RSI(14) Washout Turn",
-        "summary": "Structural 42d momentum washout: deep RSI(14) <= 30 hooking up with green SPX and red VIX.",
-        "rules": "RSI(14) <= 30 within prior 3d -> RSI(14) hooks up + Green SPX close + Red VIX close (15d cooldown)."
     },
 
     # --- TIER 2: SECONDARY / STRUCTURAL CONTEXT (OFF BY DEFAULT) ---
@@ -90,26 +97,19 @@ SIGNAL_REGISTRY = {
         "summary": "Bear gate + RSI(2) >= 80 on compressed range (<= 0.70x ATR) with depressed VIX.",
         "rules": "Bear gate | RSI(2) >= 80 | Range/ATR <= 0.70 | VIX Z <= -0.50."
     },
-    "Bot_AirPkt": {
-        "tier": 2, "side": "LONG", "hold": 5, "default_on": False, "requires_vix": True,
-        "color": "#06B6D4", "symbol": "star-diamond", "size": 12,
-        "label": "💠 [T2] VIX Bottom + Air Pocket",
-        "summary": "Core VIX/washout bottom firing deep inside the ATH-AVWAP Air Pocket (<= -8%). Best as 5d scalp.",
-        "rules": "(Bot_VIX_T1 or Bot_RSI14_Turn) AND (SPX / ATH-AVWAP - 1) <= -8.0%."
-    },
-    "Sig_Gen_Bottom": {
-        "tier": 2, "side": "LONG", "hold": 42, "default_on": False, "requires_vix": True,
-        "color": "#22C55E", "symbol": "diamond", "size": 12,
-        "label": "🟩 [T2] Generational Bottom",
-        "summary": "Cycle turn requiring bear retest, VIX & RSI(14) divergence, and peaking macro filter (HY OAS or DXY/2Y).",
-        "rules": "Bear 45d + 60d low retest + VIX/RSI divergence + shock-matched macro peak + SPX > SMA10 green day (30d cooldown)."
-    },
     "Sig_VIX_Bottom_T2": {
         "tier": 2, "side": "LONG", "hold": 21, "default_on": False, "requires_vix": True,
         "color": "#34D399", "symbol": "triangle-up", "size": 10,
         "label": "❇️ [T2] VIX Exhaustion T2",
         "summary": "Higher-frequency tactical VIX bounce (VIX/3M >= 1.01 + VRP >= 6). Strongest in bull dips.",
         "rules": "(VIX/3M >= 1.01 & VRP >= 6) + (-3% VIX wick or 5d Armed + red VIX close)."
+    },
+    "Bot_RSI14_Turn": {
+        "tier": 2, "side": "LONG", "hold": 42, "default_on": False, "requires_vix": True,
+        "color": "#059669", "symbol": "star", "size": 11,
+        "label": "🟢 [T2] RSI(14) Washout Turn",
+        "summary": "Structural 42d momentum washout: deep RSI(14) <= 30 hooking up with green SPX and red VIX. Feeds Bot_AirPkt.",
+        "rules": "RSI(14) <= 30 within prior 3d -> RSI(14) hooks up + Green SPX close + Red VIX close (15d cooldown)."
     },
 
     # --- TIER 3: LEGACY / AUDIT-ONLY (OFF BY DEFAULT) ---
