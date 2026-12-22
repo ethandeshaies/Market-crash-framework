@@ -1505,7 +1505,7 @@ def render_dashboard():
     # ==========================================================================
     # TAB 3: FULL SIGNAL AUDIT DROPDOWN & GLOSSARY (ALWAYS INCLUDES ALL SIGNALS)
     # ==========================================================================
-with t3:
+    with t3:
         st.subheader("Historical Trigger Audit (All Signals — Independent of Chart Toggles)")
         ac1, ac2 = st.columns([2.2, 1.0])
         with ac1:
