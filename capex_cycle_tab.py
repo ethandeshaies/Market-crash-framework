@@ -1,9 +1,13 @@
 """
 Global Capex Bust Cycle Framework — Standalone Dashboard & Drop-In Streamlit Tab
 Models: v4.1 Peak (80pt Structural + 20pt Execution) | Phase 2 VIX Climax | v3.3 Bottom
-Run standalone: streamlit run capex_cycle_tab.py
-Integrate later:
-    from capex_cycle_tab import render_capex_cycle_tab
+Includes: Live yfinance + FRED + Cboe (COR1M/DSPX/SKEW) feeds & Historical Signal Strength Charts
+
+Run standalone:
+    streamlit run Capp.py
+
+Integrate later as a tab:
+    from Capp import render_capex_cycle_tab
     with tab_capex:
         render_capex_cycle_tab()
 """
@@ -335,8 +339,18 @@ MODERN_OVERRIDES = pd.DataFrame(
     ]
 )
 
+# Date-stamped activation dates for slow-moving off-API fundamental pillars (prevents look-ahead bias in history chart)
+FUNDAMENTAL_ACTIVATION_DATES = {
+    "top_decile_val": "2024-11-01",        # 10 pts: CAPE >= 90th pctile
+    "capex_fcf_or_scissor": "2025-10-01",  # 15 pts: Capex > 50% OCF (Q3 '25) -> FCF < 0 (Q2 '26)
+    "circular_financing": "2025-10-01",    # 5 pts: Vendor financing / receivables bloat
+    "off_bs_spvs": "2025-07-01",           # 5 pts: Off-balance-sheet data-center SPVs
+    "customer_conc_ipo": "2026-06-01",     # 5 pts: Top-5 concentration & mega-IPO drain
+    "priv_credit_gates_par": "2026-04-15", # 4 pts: Private credit 5% gates / par stress
+}
+
 # ---------------------------------------------------------------------------
-# 3. LIVE DATA FETCHERS (CACHED, GRACEFUL FALLBACKS)
+# 2. LIVE DATA FETCHERS (YFINANCE + FRED + CBOE)
 # ---------------------------------------------------------------------------
 
 YF_TICKERS = {
@@ -401,22 +415,54 @@ def fetch_fred_series(series_id: str) -> pd.Series:
         return pd.Series(dtype=float, name=series_id)
 
 
-from shared_data import load_all_fred
-
+@st.cache_data(ttl=3600, show_spinner=False)
 def fetch_all_fred() -> dict[str, pd.Series]:
-    return load_all_fred()
+    series_ids = [
+        "BAMLH0A0HYM2",  # US HY OAS (%)
+        "BAMLH0A1HYBB",  # US BB OAS (%)
+        "BAMLH0A3HYC",   # US CCC OAS (%)
+        "DFII10",        # 10Y TIPS Real Yield (%)
+        "T10Y2Y",        # 10Y-2Y Spread (%)
+        "DGS10",         # 10Y Treasury (%)
+        "DGS2",          # 2Y Treasury (%)
+        "SOFR",          # Overnight SOFR (%)
+        "IORB",          # Interest on Reserve Balances (%)
+    ]
+    return {sid: fetch_fred_series(sid) for sid in series_ids}
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_cboe_index(symbol: str) -> pd.Series:
+    """Fetch Cboe daily historical index CSV (COR1M, DSPX, SKEW)."""
+    url = f"https://cdn.cboe.com/api/global/us_indices/daily_prices/{symbol}_History.csv"
+    try:
+        df = pd.read_csv(url)
+        if df.empty:
+            return pd.Series(dtype=float, name=symbol)
+        date_col = next((c for c in df.columns if "DATE" in c.upper()), df.columns[0])
+        val_col = next(
+            (c for c in df.columns if c.upper() in ("CLOSE", symbol.upper())),
+            df.columns[-1],
+        )
+        dates = pd.to_datetime(df[date_col], errors="coerce")
+        s = pd.to_numeric(df[val_col], errors="coerce")
+        s.index = dates
+        s = s.dropna().sort_index()
+        s.index = s.index.tz_localize(None)
+        s.name = symbol
+        return s
+    except Exception:
+        return pd.Series(dtype=float, name=symbol)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_all_cboe() -> dict[str, pd.Series]:
+    return {sym: fetch_cboe_index(sym) for sym in ["COR1M", "DSPX", "SKEW"]}
 
 
 # ---------------------------------------------------------------------------
-# 4. METRIC HELPERS
+# 3. METRIC HELPERS
 # ---------------------------------------------------------------------------
-
-def last_valid(df: pd.DataFrame, col: str) -> float | None:
-    if df.empty or col not in df.columns:
-        return None
-    s = df[col].dropna()
-    return float(s.iloc[-1]) if not s.empty else None
-
 
 def sma_last(df: pd.DataFrame, col: str, window: int) -> float | None:
     if df.empty or col not in df.columns:
@@ -443,7 +489,7 @@ def consecutive_days_above_sma(series: pd.Series, window: int = 50, n_days: int 
     if len(s) < window + n_days:
         return False
     sma = s.rolling(window).mean()
-    recent = (s.iloc[-n_days:] > sma.iloc[-n_days:])
+    recent = s.iloc[-n_days:] > sma.iloc[-n_days:]
     return bool(recent.all())
 
 
@@ -462,11 +508,10 @@ def fmt_val(val: float | None, fmt: str = "{:.2f}", suffix: str = "") -> str:
 
 
 # ---------------------------------------------------------------------------
-# 5. SCORING ENGINES (v4.1 PEAK, PHASE 2 VIX CLIMAX, v3.3 BOTTOM)
+# 4. LIVE SCORING ENGINE (v4.1 PEAK, PHASE 2 VIX CLIMAX, v3.3 BOTTOM)
 # ---------------------------------------------------------------------------
 
 def evaluate_models(closes: pd.DataFrame, fred: dict[str, pd.Series], manual: dict) -> dict:
-    # --- Pull live values ---
     spx_s = closes["^GSPC"].dropna() if "^GSPC" in closes else pd.Series(dtype=float)
     qqq_s = closes["QQQ"].dropna() if "QQQ" in closes else pd.Series(dtype=float)
     rsp_s = closes["RSP"].dropna() if "RSP" in closes else pd.Series(dtype=float)
@@ -500,7 +545,6 @@ def evaluate_models(closes: pd.DataFrame, fred: dict[str, pd.Series], manual: di
     vix_term_ratio = (vix_last / vix3m_last) if (vix_last and vix3m_last) else None
     spot_vol_corr = compute_spot_vol_corr(spx_s, vix_s, 10)
 
-    # RSP/SPY ratio checks
     rsp_spy = (rsp_s / spy_s).dropna()
     rsp_spy_div_60d = False
     rsp_spy_63d_high = False
@@ -511,7 +555,6 @@ def evaluate_models(closes: pd.DataFrame, fred: dict[str, pd.Series], manual: di
         )
         rsp_spy_63d_high = bool(rsp_spy.iloc[-1] >= rsp_spy.iloc[-63:].max() * 0.998)
 
-    # Global Canaries below 200-DMA or >8% off 1Y high
     canary_tickers = ["^N225", "^KS11", "^TWII", "^AEX"]
     canaries_broken = 0
     canary_details = []
@@ -527,7 +570,6 @@ def evaluate_models(closes: pd.DataFrame, fred: dict[str, pd.Series], manual: di
                     canaries_broken += 1
                 canary_details.append((tk, last_v, (last_v / sma200_v - 1) * 100, dd_v, broken))
 
-    # FRED live values
     hy_s = fred.get("BAMLH0A0HYM2", pd.Series(dtype=float))
     bb_s = fred.get("BAMLH0A1HYBB", pd.Series(dtype=float))
     ccc_s = fred.get("BAMLH0A3HYC", pd.Series(dtype=float))
@@ -549,27 +591,15 @@ def evaluate_models(closes: pd.DataFrame, fred: dict[str, pd.Series], manual: di
     repo_df = pd.concat([sofr_s, iorb_s], axis=1).dropna()
     repo_spread_bps = float((repo_df.iloc[-1, 0] - repo_df.iloc[-1, 1]) * 100) if not repo_df.empty else None
 
-    # =======================================================================
-    # MODEL 1: v4.1 PEAK SCORECARD (80pt Structural + 20pt Execution Gate)
-    # =======================================================================
-    # Pillar 1: Valuation & Capex Distortion (25 pts)
-    p1_val = 10 if manual["top_decile_val"] else 0
-    p1_capex = 15 if manual["capex_fcf_or_scissor"] else 0
-    p1_score = p1_val + p1_capex
-
-    # Pillar 2: Upstream Canaries & Margin Breadth (20 pts)
-    p2_breadth = 8 if (rsp_spy_div_60d or manual["force_breadth_div"]) else 0
-    p2_canaries = min(12, canaries_broken * 3)
-    p2_score = p2_breadth + p2_canaries
-
-    # Pillar 3: Shadow Financing, SPVs & Concentration (15 pts)
+    # --- MODEL 1: v4.1 PEAK SCORECARD ---
+    p1_score = (10 if manual["top_decile_val"] else 0) + (15 if manual["capex_fcf_or_scissor"] else 0)
+    p2_score = (8 if (rsp_spy_div_60d or manual["force_breadth_div"]) else 0) + min(12, canaries_broken * 3)
     p3_score = (
         (5 if manual["circular_financing"] else 0)
         + (5 if manual["off_bs_spvs"] else 0)
         + (5 if manual["customer_conc_ipo"] else 0)
     )
 
-    # Pillar 4: Credit & Cost of Capital (20 pts)
     p4_real_rate = 6 if (tips10 is not None and tips10 >= 2.0) else 0
     p4_bizd = 4 if (bizd_last is not None and bizd_50 is not None and bizd_last < bizd_50) else 0
     p4_priv_manual = 4 if manual["priv_credit_gates_par"] else 0
@@ -582,7 +612,6 @@ def evaluate_models(closes: pd.DataFrame, fred: dict[str, pd.Series], manual: di
 
     structural_score = p1_score + p2_score + p3_score + p4_score
 
-    # Pillar 5: Mandatory Execution & Correlation Gate (20 pts)
     anti_blowoff_active = bool(
         spot_vol_corr is not None and spot_vol_corr > 0.25 and vix_last is not None and vix_last >= 18.0
     )
@@ -606,7 +635,6 @@ def evaluate_models(closes: pd.DataFrame, fred: dict[str, pd.Series], manual: di
     )
     p5_corr = 6 if corr_confirmed else 0
 
-    # Reset / Invalidation Gate
     spx_5d_above_50 = consecutive_days_above_sma(spx_s, 50, 5)
     bizd_above_50 = bool(bizd_last is not None and bizd_50 is not None and bizd_last > bizd_50)
     reset_triggered = bool(
@@ -617,30 +645,23 @@ def evaluate_models(closes: pd.DataFrame, fred: dict[str, pd.Series], manual: di
     execution_score = 0 if reset_triggered else (p5_trend + p5_right_shoulder + p5_corr)
     v41_total = structural_score + execution_score
 
-    # =======================================================================
-    # MODEL 2: PHASE 2 VIX CLIMAX (4 Pillars)
-    # =======================================================================
+    # --- MODEL 2: PHASE 2 VIX CLIMAX ---
     vix_p1 = bool(
         vix_last is not None
         and vix_last >= 45.0
         and ((vix9d_ratio is not None and vix9d_ratio > 1.15) or (vix_term_ratio is not None and vix_term_ratio > 1.15))
     )
-    vvix_lower_high = False
-    if len(vvix_s) >= 20:
-        vvix_lower_high = bool(vvix_s.iloc[-1] < vvix_s.iloc[-20:].max() * 0.94)
+    vvix_lower_high = bool(len(vvix_s) >= 20 and vvix_s.iloc[-1] < vvix_s.iloc[-20:].max() * 0.94)
     vix_p2 = bool(vix_last is not None and vix_last >= 40.0 and (vvix_lower_high or manual["vix_intraday_drop_12"]))
     vix_p3 = bool(manual["cor1m"] >= 70.0)
     vix_p4 = bool(repo_stressed or manual["fed_verbal_intervention"])
     vix_climax_count = sum([vix_p1, vix_p2, vix_p3, vix_p4])
 
-    # =======================================================================
-    # MODEL 3: v3.3 HARDENED BOTTOM MODEL (4 Pillars)
-    # =======================================================================
+    # --- MODEL 3: v3.3 HARDENED BOTTOM ---
     b_p1 = bool(manual["silicon_btb_le_080"])
     b_p2_ab = bool(manual["path_a_capex_cut_30"] or manual["path_b_gpu_resale_50"])
     b_p2_c = bool(manual["path_c_accord_20"])
     b_p2 = b_p2_ab or b_p2_c
-
     b_p3 = bool(
         manual["sector_wt_drop_35"]
         and (rsp_spy_63d_high or manual["breadth_20d_thrust"])
@@ -695,6 +716,164 @@ def evaluate_models(closes: pd.DataFrame, fred: dict[str, pd.Series], manual: di
 
 
 # ---------------------------------------------------------------------------
+# 5. VECTORIZED HISTORICAL SIGNAL ENGINE (ZERO LOOK-AHEAD BIAS)
+# ---------------------------------------------------------------------------
+
+def compute_signal_history(
+    closes: pd.DataFrame,
+    fred: dict[str, pd.Series],
+    cboe: dict[str, pd.Series],
+    use_fundamental_schedule: bool = True,
+) -> pd.DataFrame:
+    """Compute daily history for v4.1 Peak, Pure Market-Only Score, VIX Climax & v3.3 Bottom."""
+    if closes.empty or "^GSPC" not in closes:
+        return pd.DataFrame()
+
+    spx = closes["^GSPC"].dropna()
+    if spx.empty:
+        return pd.DataFrame()
+    idx = spx.index
+
+    def align(s: pd.Series | None) -> pd.Series:
+        if s is None or s.empty:
+            return pd.Series(np.nan, index=idx)
+        return s.dropna().reindex(idx).ffill()
+
+    qqq = align(closes["QQQ"]) if "QQQ" in closes else pd.Series(np.nan, index=idx)
+    rsp = align(closes["RSP"]) if "RSP" in closes else pd.Series(np.nan, index=idx)
+    spy = align(closes["SPY"]) if "SPY" in closes else pd.Series(np.nan, index=idx)
+    bizd = align(closes["BIZD"]) if "BIZD" in closes else pd.Series(np.nan, index=idx)
+    btc = align(closes["BTC-USD"]) if "BTC-USD" in closes else pd.Series(np.nan, index=idx)
+    vix = align(closes["^VIX"]) if "^VIX" in closes else pd.Series(np.nan, index=idx)
+    vix9d = align(closes["^VIX9D"]) if "^VIX9D" in closes else pd.Series(np.nan, index=idx)
+    vix3m = align(closes["^VIX3M"]) if "^VIX3M" in closes else pd.Series(np.nan, index=idx)
+    vvix = align(closes["^VVIX"]) if "^VVIX" in closes else pd.Series(np.nan, index=idx)
+
+    spx_20 = spx.rolling(20).mean()
+    spx_50 = spx.rolling(50).mean()
+    spx_200 = spx.rolling(200).mean()
+    qqq_200 = qqq.rolling(200).mean()
+    bizd_50 = bizd.rolling(50).mean()
+
+    hy_bps = align(fred.get("BAMLH0A0HYM2")) * 100.0
+    bb_bps = align(fred.get("BAMLH0A1HYBB")) * 100.0
+    tips10 = align(fred.get("DFII10"))
+    t10y2y = align(fred.get("T10Y2Y"))
+    dgs2 = align(fred.get("DGS2"))
+    repo_bps = (align(fred.get("SOFR")) - align(fred.get("IORB"))) * 100.0
+
+    cor1m = align(cboe.get("COR1M"))
+    dspx = align(cboe.get("DSPX"))
+    skew = align(cboe.get("SKEW"))
+    skew_pctile = skew.rolling(252, min_periods=60).rank(pct=True) * 100.0
+
+    # Pillar 1 & 3 + Private Credit Schedule (44 pts max)
+    p1 = pd.Series(0.0, index=idx)
+    p3 = pd.Series(0.0, index=idx)
+    p4_priv_sched = pd.Series(0.0, index=idx)
+    if use_fundamental_schedule:
+        p1 += np.where(idx >= pd.Timestamp(FUNDAMENTAL_ACTIVATION_DATES["top_decile_val"]), 10.0, 0.0)
+        p1 += np.where(idx >= pd.Timestamp(FUNDAMENTAL_ACTIVATION_DATES["capex_fcf_or_scissor"]), 15.0, 0.0)
+        p3 += np.where(idx >= pd.Timestamp(FUNDAMENTAL_ACTIVATION_DATES["circular_financing"]), 5.0, 0.0)
+        p3 += np.where(idx >= pd.Timestamp(FUNDAMENTAL_ACTIVATION_DATES["off_bs_spvs"]), 5.0, 0.0)
+        p3 += np.where(idx >= pd.Timestamp(FUNDAMENTAL_ACTIVATION_DATES["customer_conc_ipo"]), 5.0, 0.0)
+        p4_priv_sched += np.where(idx >= pd.Timestamp(FUNDAMENTAL_ACTIVATION_DATES["priv_credit_gates_par"]), 4.0, 0.0)
+
+    # Pillar 2: Breadth & 4 Global Canaries (20 pts, 100% Market-Driven)
+    rsp_spy = rsp / spy
+    rsp_spy_200 = rsp_spy.rolling(200).mean()
+    rsp_div = (rsp_spy < rsp_spy.rolling(63).max() * 0.99) | (rsp_spy < rsp_spy_200)
+    p2_breadth = rsp_div.fillna(False).astype(float) * 8.0
+
+    canaries_broken = pd.Series(0.0, index=idx)
+    for tk in ["^N225", "^KS11", "^TWII", "^AEX"]:
+        if tk in closes:
+            cs = align(closes[tk])
+            cs_200 = cs.rolling(200).mean()
+            cs_dd = (cs / cs.rolling(252, min_periods=20).max() - 1.0) * 100.0
+            canaries_broken += ((cs < cs_200) | (cs_dd <= -8.0)).fillna(False).astype(float)
+    p2_canaries = (canaries_broken * 3.0).clip(upper=12.0)
+    p2 = p2_breadth + p2_canaries
+
+    # Pillar 4: Credit & Cost of Capital (16 Market pts + 4 Schedule pts = 20 pts)
+    p4_real = (tips10 >= 2.0).fillna(False).astype(float) * 6.0
+    p4_bizd = (bizd < bizd_50).fillna(False).astype(float) * 4.0
+    p4_bb = (bb_bps >= 200.0).fillna(False).astype(float) * 3.0
+    hy_exp_low = hy_bps.expanding(min_periods=20).min()
+    hy_widen_50 = (hy_bps - hy_exp_low) >= 50.0
+    repo_stress = repo_bps >= 25.0
+    btc_stress = (idx >= pd.Timestamp("2025-01-01")) & (btc < 70000.0)
+    p4_liq = (hy_widen_50 | repo_stress | btc_stress).fillna(False).astype(float) * 3.0
+
+    p4_market = p4_real + p4_bizd + p4_bb + p4_liq
+    p4 = p4_market + p4_priv_sched
+
+    structural = p1 + p2 + p3 + p4
+
+    # Pillar 5: Execution & Correlation Gate (20 pts, 100% Market-Driven)
+    p5_trend = (
+        (spx < spx_50).fillna(False).astype(float) * 4.0
+        + ((spx < spx_200) | (qqq < qqq_200)).fillna(False).astype(float) * 4.0
+    )
+
+    spx_dd_63 = (spx / spx.rolling(63, min_periods=10).max() - 1.0) * 100.0
+    recently_below_50 = (spx < spx_50).rolling(30).max().fillna(0).astype(bool)
+    p5_rs = (
+        (spx < spx_20).fillna(False).astype(float) * 3.0
+        + ((spx < spx_20) & recently_below_50 & (spx_dd_63 <= -3.0)).fillna(False).astype(float) * 3.0
+    )
+
+    dspx_peaking = (dspx < dspx.rolling(10).max() * 0.97) | (cor1m.diff(5) > 3.0)
+    corr_confirm = ((cor1m >= 25.0) & dspx_peaking) | ((skew_pctile >= 90.0) & (bizd < bizd_50))
+    p5_corr = corr_confirm.fillna(False).astype(float) * 6.0
+
+    reset_gate = ((spx > spx_50).rolling(5).sum() == 5) & (bizd > bizd_50)
+    execution = pd.Series(np.where(reset_gate.fillna(False), 0.0, p5_trend + p5_rs + p5_corr), index=idx)
+
+    v41_total = structural + execution
+
+    # Pure Market-Only Score (P2 20 + P4_mkt 16 + P5 20 = 56 pts max -> normalized 0-100)
+    market_only_pct = ((p2 + p4_market + execution) / 56.0) * 100.0
+
+    # Phase 2 VIX Climax (0-4)
+    vc_p1 = (vix >= 45.0) & (((vix9d / vix) > 1.15) | ((vix / vix3m) > 1.15))
+    vc_p2 = (vix >= 40.0) & (vvix < vvix.rolling(20).max() * 0.94)
+    vc_p3 = cor1m >= 70.0
+    vc_p4 = repo_stress
+    vix_climax = (
+        vc_p1.fillna(False).astype(int)
+        + vc_p2.fillna(False).astype(int)
+        + vc_p3.fillna(False).astype(int)
+        + vc_p4.fillna(False).astype(int)
+    )
+
+    # v3.3 Market-Only Bottom Proxy (0-2 Market Pillars)
+    rsp_63_hi = rsp_spy >= rsp_spy.rolling(63).max() * 0.998
+    hy_1y_pk = hy_bps.rolling(252, min_periods=20).max()
+    hy_narrow = (hy_1y_pk >= 450.0) & (((hy_1y_pk - hy_bps) / hy_1y_pk >= 0.15) | ((hy_1y_pk - hy_bps) >= 100.0))
+    bull_steep = (t10y2y > t10y2y.shift(21)) & (dgs2 < dgs2.shift(21))
+    bot_p4 = hy_narrow & (bizd > bizd_50) & bull_steep
+    bottom_mkt = rsp_63_hi.fillna(False).astype(int) + bot_p4.fillna(False).astype(int)
+
+    return pd.DataFrame(
+        {
+            "SPX": spx,
+            "v41_Total": v41_total,
+            "Structural_80": structural,
+            "Execution_20": execution,
+            "Market_Only_100": market_only_pct,
+            "VIX_Climax_4": vix_climax,
+            "Bottom_Mkt_2": bottom_mkt,
+            "COR1M": cor1m,
+            "DSPX": dspx,
+            "SKEW_Pctile": skew_pctile,
+            "Trigger_Active": (structural >= 65.0) & (execution >= 14.0) & (~reset_gate.fillna(False)),
+        },
+        index=idx,
+    )
+
+
+# ---------------------------------------------------------------------------
 # 6. PLOTLY VISUALIZATION BUILDERS
 # ---------------------------------------------------------------------------
 
@@ -744,6 +923,107 @@ def plot_v41_gauges(v41: dict) -> go.Figure:
         col=2,
     )
     fig.update_layout(height=270, margin=dict(l=20, r=20, t=50, b=10), paper_bgcolor="rgba(0,0,0,0)")
+    return fig
+
+
+def plot_signal_history(hist: pd.DataFrame, lookback_days: int) -> go.Figure:
+    df = hist.iloc[-lookback_days:] if len(hist) > lookback_days else hist
+
+    fig = make_subplots(
+        rows=3,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.07,
+        row_heights=[0.52, 0.25, 0.23],
+        specs=[[{"secondary_y": True}], [{}], [{}]],
+        subplot_titles=(
+            "v4.1 Signal Strength Over Time (Full Composite vs. Pure Market-Only) & S&P 500",
+            "Pillar 5 Execution & Correlation Gate ('The Spark', 0–20 | Trigger >= 14)",
+            "Phase 2 VIX Climax (0–4) & v3.3 Market Bottom Proxy (0–2)",
+        ),
+    )
+
+    fig.add_trace(
+        go.Scatter(
+            x=df.index, y=df["v41_Total"], name="v4.1 Composite (0–100)",
+            line=dict(color="#EF553B", width=2.3),
+        ),
+        row=1, col=1, secondary_y=False,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=df.index, y=df["Market_Only_100"], name="Pure Market-Only Score (0–100%)",
+            line=dict(color="#FFA15A", width=1.6, dash="dot"),
+        ),
+        row=1, col=1, secondary_y=False,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=df.index, y=df["Structural_80"], name="Structural Fragility (0–80)",
+            line=dict(color="#AB63FA", width=1.4), opacity=0.75,
+        ),
+        row=1, col=1, secondary_y=False,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=df.index, y=df["SPX"], name="S&P 500 (Right Axis)",
+            line=dict(color="#636EFA", width=1.8), opacity=0.85,
+        ),
+        row=1, col=1, secondary_y=True,
+    )
+    fig.add_hline(y=79, line_dash="dash", line_color="#EF553B", row=1, col=1, annotation_text="Trigger Zone (79+)")
+    fig.add_hline(y=65, line_dash="dot", line_color="#FECB52", row=1, col=1, annotation_text="Armed (65)")
+
+    # Shade active full-trigger windows
+    trig_mask = df["Trigger_Active"]
+    if trig_mask.any():
+        in_span = False
+        start_dt = None
+        for dt, active in trig_mask.items():
+            if active and not in_span:
+                start_dt, in_span = dt, True
+            elif not active and in_span:
+                fig.add_vrect(x0=start_dt, x1=dt, fillcolor="rgba(239,85,59,0.14)", line_width=0, row=1, col=1)
+                in_span = False
+        if in_span:
+            fig.add_vrect(x0=start_dt, x1=df.index[-1], fillcolor="rgba(239,85,59,0.14)", line_width=0, row=1, col=1)
+
+    fig.add_trace(
+        go.Scatter(
+            x=df.index, y=df["Execution_20"], name="Pillar 5 Execution (0–20)",
+            fill="tozeroy", line=dict(color="#19D3F3", width=1.8), fillcolor="rgba(25,211,243,0.18)",
+        ),
+        row=2, col=1,
+    )
+    fig.add_hline(y=14, line_dash="dash", line_color="#EF553B", row=2, col=1, annotation_text="Exec Trigger (14/20)")
+
+    fig.add_trace(
+        go.Scatter(
+            x=df.index, y=df["VIX_Climax_4"], name="Phase 2 VIX Climax (0–4)",
+            line=dict(color="#FECB52", width=2, shape="hv"),
+        ),
+        row=3, col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=df.index, y=df["Bottom_Mkt_2"], name="v3.3 Market Bottom Proxy (0–2)",
+            line=dict(color="#00CC96", width=2, shape="hv"),
+        ),
+        row=3, col=1,
+    )
+
+    fig.update_yaxes(title_text="Score", range=[0, 105], row=1, col=1, secondary_y=False)
+    fig.update_yaxes(title_text="S&P 500", row=1, col=1, secondary_y=True)
+    fig.update_yaxes(title_text="Exec (0–20)", range=[0, 21], row=2, col=1)
+    fig.update_yaxes(title_text="Pillars", range=[-0.2, 4.3], row=3, col=1)
+    fig.update_layout(
+        height=740,
+        hovermode="x unified",
+        margin=dict(l=20, r=20, t=55, b=20),
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+    )
     return fig
 
 
@@ -878,16 +1158,17 @@ def plot_credit_plumbing(closes: pd.DataFrame, fred: dict[str, pd.Series], lookb
     return fig
 
 
-def plot_vol_term_structure(closes: pd.DataFrame, lookback_days: int) -> go.Figure:
+def plot_vol_term_structure(closes: pd.DataFrame, cboe: dict[str, pd.Series], lookback_days: int) -> go.Figure:
     fig = make_subplots(
-        rows=2,
+        rows=3,
         cols=1,
         shared_xaxes=True,
-        vertical_spacing=0.08,
-        row_heights=[0.6, 0.4],
+        vertical_spacing=0.07,
+        row_heights=[0.42, 0.29, 0.29],
         subplot_titles=(
             "VIX Complex: 9-Day (^VIX9D), 30-Day (^VIX) & 3-Month (^VIX3M)",
             "Term Structure Ratios: VIX9D/VIX & VIX/VIX3M (Inversion Trigger > 1.15)",
+            "Cboe Dispersion (DSPX) vs. 1M Implied Correlation (COR1M)",
         ),
     )
     sl = slice(-lookback_days, None)
@@ -907,7 +1188,16 @@ def plot_vol_term_structure(closes: pd.DataFrame, lookback_days: int) -> go.Figu
     fig.add_hline(y=1.15, line_dash="dash", line_color="#EF553B", row=2, col=1, annotation_text="Extreme Backwardation (1.15)")
     fig.add_hline(y=1.0, line_dash="dot", line_color="#FECB52", row=2, col=1)
 
-    fig.update_layout(height=520, hovermode="x unified", margin=dict(l=20, r=20, t=40, b=20), paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
+    cor1m = cboe.get("COR1M", pd.Series(dtype=float))
+    dspx = cboe.get("DSPX", pd.Series(dtype=float))
+    if not cor1m.empty:
+        fig.add_trace(go.Scatter(x=cor1m.index[sl], y=cor1m.iloc[sl], name="COR1M", line=dict(color="#19D3F3", width=2)), row=3, col=1)
+        fig.add_hline(y=25, line_dash="dot", line_color="#FFA15A", row=3, col=1, annotation_text="P5C Gate (25)")
+        fig.add_hline(y=70, line_dash="dash", line_color="#EF553B", row=3, col=1, annotation_text="Climax (70)")
+    if not dspx.empty:
+        fig.add_trace(go.Scatter(x=dspx.index[sl], y=dspx.iloc[sl], name="DSPX", line=dict(color="#FF6692", width=1.6)), row=3, col=1)
+
+    fig.update_layout(height=680, hovermode="x unified", margin=dict(l=20, r=20, t=40, b=20), paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
     return fig
 
 
@@ -1024,7 +1314,6 @@ def render_capex_cycle_tab() -> None:
         "Unified v4.1 Peak Model • Phase 2 VIX Climax • Hardened v3.3 Bottom Model"
     )
 
-    # Top controls row (inline so it never collides with a parent app's sidebar)
     ctrl_col1, ctrl_col2, ctrl_col3 = st.columns([3, 1.5, 1])
     with ctrl_col1:
         view = st.radio(
@@ -1055,12 +1344,31 @@ def render_capex_cycle_tab() -> None:
     lookback_map = {"6M (126d)": 126, "1Y (252d)": 252, "2Y (504d)": 504, "3Y (756d)": 756}
     lookback_days = lookback_map[lookback_label]
 
-    with st.spinner("Fetching live market & FRED plumbing data..."):
+    with st.spinner("Fetching live market, FRED, and Cboe volatility feeds..."):
         closes = fetch_yf_closes(period="3y")
         fred = fetch_all_fred()
+        cboe = fetch_all_cboe()
 
-    # Manual / Off-API Input Panel (Collapsed by default, cleanly keyed)
-    with st.expander("Off-API / Fundamental Calibration Inputs (Defaults Reflect Dec 2026 Cycle State)", expanded=False):
+    # Auto-derive live Cboe defaults for Pillar 5C & VIX Climax (with clean fallbacks)
+    cor1m_s = cboe.get("COR1M", pd.Series(dtype=float))
+    dspx_s = cboe.get("DSPX", pd.Series(dtype=float))
+    skew_s = cboe.get("SKEW", pd.Series(dtype=float))
+
+    cboe_loaded = not cor1m_s.empty
+    default_cor1m = float(np.clip(round(float(cor1m_s.iloc[-1]), 1), 5.0, 95.0)) if not cor1m_s.empty else 22.0
+    default_dspx_peaking = bool(
+        (not dspx_s.empty and len(dspx_s) >= 10 and dspx_s.iloc[-1] < dspx_s.iloc[-10:].max() * 0.97)
+        or (not cor1m_s.empty and len(cor1m_s) >= 6 and (cor1m_s.iloc[-1] - cor1m_s.iloc[-6]) > 3.0)
+    )
+    if not skew_s.empty and len(skew_s) >= 60:
+        default_skew_pctile = int(round(float(skew_s.iloc[-252:].rank(pct=True).iloc[-1] * 100)))
+    else:
+        default_skew_pctile = 82
+
+    with st.expander(
+        f"Off-API / Fundamental Calibration Inputs (Cboe Auto-Feed: {'LIVE' if cboe_loaded else 'Fallback'})",
+        expanded=False,
+    ):
         mc1, mc2, mc3 = st.columns(3)
         with mc1:
             st.markdown("**v4.1 Structural & Plumbing**")
@@ -1072,11 +1380,11 @@ def render_capex_cycle_tab() -> None:
             customer_conc_ipo = st.checkbox("Top-5 Customer Conc >50% / Mega-IPO Drain (5 pts)", value=True, key="capex_m_conc")
             priv_credit_gates_par = st.checkbox("Private Credit 5% Gates / >7% Bonds <80c (4 pts)", value=True, key="capex_m_gates")
         with mc2:
-            st.markdown("**Pillar 5 Correlation & VIX Climax (Cboe / Live Tape)**")
+            st.markdown("**Pillar 5 Correlation & VIX Climax (Auto-Seeded from Cboe)**")
             failed_right_shoulder = st.checkbox("Failed Right-Shoulder Bounce on Weak Vol", value=True, key="capex_m_rs")
-            cor1m = st.slider("Cboe 1M Implied Correlation (COR1M)", 5.0, 95.0, 22.0, 1.0, key="capex_m_cor1m")
-            dspx_peaking = st.checkbox("Dispersion (DSPX) Peaking / Rolling Over", value=False, key="capex_m_dspx")
-            skew_pctile = st.slider("SPX 1M 25-Delta Skew Percentile", 0, 100, 82, 1, key="capex_m_skew")
+            cor1m = st.slider("Cboe 1M Implied Correlation (COR1M)", 5.0, 95.0, default_cor1m, 0.5, key="capex_m_cor1m")
+            dspx_peaking = st.checkbox("Dispersion (DSPX) Peaking / Rolling Over", value=default_dspx_peaking, key="capex_m_dspx")
+            skew_pctile = st.slider("SPX 1M Skew 1Y Percentile", 0, 100, default_skew_pctile, 1, key="capex_m_skew")
             vix_intraday_drop_12 = st.checkbox("Intraday VIX Dropped >=12% Off Morning High", value=False, key="capex_m_vix12")
             fed_verbal_intervention = st.checkbox("Fed / Treasury Emergency Liquidity Talk", value=False, key="capex_m_fedverb")
             st.markdown("**v4.1 Falsification / Reset Tripwires**")
@@ -1124,10 +1432,9 @@ def render_capex_cycle_tab() -> None:
     bot = res["v33_bottom"]
 
     # =======================================================================
-    # VIEW 1: LIVE SIGNAL COMMAND CENTER
+    # VIEW 1: LIVE SIGNAL COMMAND CENTER + SIGNAL STRENGTH HISTORY
     # =======================================================================
     if view == "Live Signals (v4.1 / VIX / v3.3)":
-        # Executive Signal Banner
         if bot["count"] == 4:
             branch = "PATH C (Accord 2.0 Reflation)" if bot["p2_c"] else "PATH A/B (Deflationary Cleanse)"
             st.success(f"**ACTIVE REGIME: ACT III BOTTOM TRIGGERED (4/4) — {branch}.** Deploy Act III allocation playbook.")
@@ -1145,7 +1452,6 @@ def render_capex_cycle_tab() -> None:
         else:
             st.info("**ACTIVE REGIME: PRE-PEAK / MONITOR.** Structural fragility below Terminal Zone (<65/80).")
 
-        # Top KPI Strip
         k1, k2, k3, k4, k5 = st.columns(5)
         k1.metric("v4.1 Composite", f"{v41['total']} / 100", f"Struct {v41['structural']}/80 | Exec {v41['execution']}/20")
         k2.metric("Phase 2 VIX Climax", f"{vc['count']} / 4 Pillars", f"VIX: {fmt_val(live['vix'])}")
@@ -1153,7 +1459,6 @@ def render_capex_cycle_tab() -> None:
         k4.metric("SPX vs. 200-DMA", fmt_val(live["spx"], "{:,.1f}"), f"1Y DD: {fmt_val(live['spx_dd'], '{:+.1f}', '%')}")
         k5.metric("BB / HY OAS (FRED)", f"{fmt_val(live['bb_bps'], '{:.0f}')} / {fmt_val(live['hy_bps'], '{:.0f}')} bps", "BB Trigger >= 200 bps")
 
-        # Gauges + IV Execution Box
         g_col, iv_col = st.columns([1.45, 1])
         with g_col:
             st.plotly_chart(plot_v41_gauges(v41), use_container_width=True)
@@ -1179,7 +1484,40 @@ def render_capex_cycle_tab() -> None:
                 f"Act I Cash Rule: `SGOV/BIL` while hikes priced -> `SHY/VGSH` on pause (Zero unhedged `TLT`/`ZROZ`)."
             )
 
-        # Detailed Scorecard Tables
+        # --- NEW: SIGNAL STRENGTH HISTORY OVER TIME ---
+        st.divider()
+        h_col1, h_col2, h_col3 = st.columns([2.4, 1.3, 0.9])
+        with h_col1:
+            st.subheader("Signal Strength History Over Time")
+        with h_col2:
+            use_sched = st.toggle(
+                "Apply Point-in-Time Fundamental Schedule",
+                value=True,
+                key="capex_hist_sched",
+            )
+        hist_df = compute_signal_history(closes, fred, cboe, use_fundamental_schedule=use_sched)
+        with h_col3:
+            if not hist_df.empty:
+                st.download_button(
+                    "Export History CSV",
+                    data=hist_df.to_csv().encode("utf-8"),
+                    file_name="capex_v41_signal_history.csv",
+                    mime="text/csv",
+                    key="capex_hist_csv",
+                    use_container_width=True,
+                )
+
+        if not hist_df.empty:
+            st.caption(
+                "Compares **v4.1 Composite (0–100)** (date-stamped fundamental activations + daily market feeds) against "
+                "**Pure Market-Only Score (0–100%)** (100% automated daily breadth, global canaries, FRED credit/rates, BIZD, BTC, Cboe COR1M/DSPX/SKEW). "
+                "Red shaded bands mark active full-trigger regimes (Structural >= 65 AND Execution >= 14)."
+            )
+            st.plotly_chart(plot_signal_history(hist_df, lookback_days), use_container_width=True)
+        else:
+            st.info("Insufficient price history to plot signal timeline.")
+
+        # --- BREAKDOWN TABLES ---
         st.divider()
         sc1, sc2 = st.columns(2)
         with sc1:
@@ -1192,7 +1530,7 @@ def render_capex_cycle_tab() -> None:
                     {"Pillar": "4. Credit & Cost-of-Capital Plumbing", "Score": f"{v41['p4']} / 20", "Live Reading / Input": f"10Y Real: {fmt_val(live['tips10'], '{:.2f}', '%')} | BB: {fmt_val(live['bb_bps'], '{:.0f}')}bps | BIZD<50DMA: {not live['bizd_above_50']} | BTC: {fmt_val(live['btc'], '${:,.0f}')}"},
                     {"Pillar": "5A. Execution: Primary Trend Break", "Score": f"{v41['p5_trend']} / 8", "Live Reading / Input": f"SPX: {fmt_val(live['spx'], '{:,.0f}')} (50d: {fmt_val(live['spx_50'], '{:,.0f}')}, 200d: {fmt_val(live['spx_200'], '{:,.0f}')}) | QQQ<200d: {bool(live['qqq'] and live['qqq_200'] and live['qqq'] < live['qqq_200'])}"},
                     {"Pillar": "5B. Execution: Failed Right Shoulder", "Score": f"{v41['p5_right_shoulder']} / 6", "Live Reading / Input": f"SPX < 20-DMA ({fmt_val(live['spx_20'], '{:,.0f}')}) & Weak Bounce Confirmed: {manual_inputs['failed_right_shoulder']}"},
-                    {"Pillar": "5C. Execution: Correlation Confirm", "Score": f"{v41['p5_corr']} / 6", "Live Reading / Input": f"COR1M: {cor1m:.0f} (>=25) | DSPX Peaking: {dspx_peaking} | 1M Skew: {skew_pctile}th %ile"},
+                    {"Pillar": "5C. Execution: Correlation Confirm", "Score": f"{v41['p5_corr']} / 6", "Live Reading / Input": f"COR1M: {cor1m:.1f} (>=25) | DSPX Peaking: {dspx_peaking} | 1M Skew: {skew_pctile}th %ile"},
                 ]
             )
             st.dataframe(v41_df, use_container_width=True, hide_index=True)
@@ -1203,7 +1541,7 @@ def render_capex_cycle_tab() -> None:
                 [
                     {"Model": "VIX Climax P1", "Criterion": "VIX >= 45 & VIX9D/VIX or VIX/VIX3M > 1.15", "Status": "PASS" if vc["p1"] else "WAIT", "Live": f"VIX {fmt_val(live['vix'])} | 9D/30D {fmt_val(live['vix9d_ratio'])} | 30D/3M {fmt_val(live['vix_term_ratio'])}"},
                     {"Model": "VIX Climax P2", "Criterion": "VVIX Lower High or VIX -12% Off Intraday High", "Status": "PASS" if vc["p2"] else "WAIT", "Live": f"VVIX: {fmt_val(live['vvix'])}"},
-                    {"Model": "VIX Climax P3", "Criterion": "Dispersion Unwind Climax (COR1M >= 70)", "Status": "PASS" if vc["p3"] else "WAIT", "Live": f"COR1M: {cor1m:.0f}"},
+                    {"Model": "VIX Climax P3", "Criterion": "Dispersion Unwind Climax (COR1M >= 70)", "Status": "PASS" if vc["p3"] else "WAIT", "Live": f"COR1M: {cor1m:.1f}"},
                     {"Model": "VIX Climax P4", "Criterion": "SOFR-IORB >= 25 bps or Fed Liquidity Talk", "Status": "PASS" if vc["p4"] else "WAIT", "Live": f"SOFR-IORB: {fmt_val(live['repo_spread_bps'], '{:+.1f}', ' bps')}"},
                     {"Model": "v3.3 Bottom P1", "Criterion": "Silicon / CoWoS Book-to-Bill <= 0.80", "Status": "PASS" if bot["p1"] else "WAIT", "Live": "Manual supply-chain check"},
                     {"Model": "v3.3 Bottom P2", "Criterion": "Path A (Capex -30%) OR Path B (GPU -50%) OR Path C (Accord 2.0)", "Status": "PASS" if bot["p2"] else "WAIT", "Live": f"Path A/B: {bot['p2_ab']} | Path C: {bot['p2_c']}"},
@@ -1235,7 +1573,6 @@ def render_capex_cycle_tab() -> None:
             )
         st.plotly_chart(plot_global_cascade(closes, selected_global, lookback_days, global_mode), use_container_width=True)
 
-        # Canary Snapshot Table
         if live["canary_details"]:
             cdf = pd.DataFrame(
                 [
@@ -1262,8 +1599,8 @@ def render_capex_cycle_tab() -> None:
         st.plotly_chart(plot_credit_plumbing(closes, fred, lookback_days), use_container_width=True)
 
         st.divider()
-        st.subheader("4. Volatility Complex & Term Structure (Phase 2 Climax Monitor)")
-        st.plotly_chart(plot_vol_term_structure(closes, lookback_days), use_container_width=True)
+        st.subheader("4. Volatility Complex, Term Structure & Cboe Dispersion / Correlation")
+        st.plotly_chart(plot_vol_term_structure(closes, cboe, lookback_days), use_container_width=True)
 
     # =======================================================================
     # VIEW 3: HISTORICAL DATASET EXPLORER & MONOPOLY STOPWATCH
