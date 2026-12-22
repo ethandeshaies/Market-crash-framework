@@ -1567,7 +1567,59 @@ def render_dashboard():
             st.dataframe(disp.round(2), width="stretch")
         else:
             st.info("No triggers for this signal inside the selected filter window.")
+            
+        st.divider()
+        scope_lbl = "Bear Markets Only" if bear_only else "1998–Present"
+        st.subheader(f"All-Signal Leaderboard ({hold_choice} Hold | {scope_lbl})")
 
+        ret_cache = {}
+        lb_rows = []
+        for sig_k, s_meta in SIGNAL_REGISTRY.items():
+            if sig_k not in df_audit.columns:
+                continue
+            sig_h = s_meta["hold"] if hold_choice == "Default" else int(hold_choice.replace("d", ""))
+            if sig_h not in ret_cache:
+                r_col = f"Ret_{sig_h}d"
+                if r_col in hist_df.columns:
+                    ret_cache[sig_h] = hist_df[r_col]
+                else:
+                    ret_cache[sig_h] = (hist_df["SPX_O"].shift(-(sig_h + 1)) / hist_df["SPX_O"].shift(-1) - 1.0) * 100.0 - COST_BPS
+
+            sig_sgn = -1.0 if s_meta["side"] == "SHORT" else 1.0
+            sig_idx = df_audit.index[df_audit[sig_k].fillna(False)]
+            rets = (sig_sgn * ret_cache[sig_h].reindex(sig_idx)).dropna()
+
+            st_row = summarize_returns(rets)
+            gross_win = rets[rets > 0].sum()
+            gross_loss = abs(rets[rets < 0].sum())
+            if len(rets) == 0:
+                pf_sort = -1.0
+            elif gross_loss == 0:
+                pf_sort = float("inf") if gross_win > 0 else 0.0
+            else:
+                pf_sort = float(gross_win / gross_loss)
+
+            lb_rows.append({
+                "Side": s_meta["side"],
+                "Tier": f"T{s_meta['tier']}",
+                "Signal": sig_k,
+                "Hold": f"{sig_h}d",
+                "N": st_row["N"],
+                "Win Rate": st_row["Win%"],
+                "Avg Ret": st_row["Avg"],
+                "Worst": st_row["Worst"],
+                "PF": st_row["PF"],
+                "_pf_sort": pf_sort,
+            })
+
+        if lb_rows:
+            lb_df = (
+                pd.DataFrame(lb_rows)
+                .sort_values(by=["Side", "_pf_sort"], ascending=[True, False])
+                .drop(columns=["_pf_sort"])
+            )
+            st.dataframe(lb_df, width="stretch", hide_index=True)
+            
         st.divider()
         st.subheader("Complete Signal Glossary")
         glossary_df = pd.DataFrame([
