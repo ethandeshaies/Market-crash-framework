@@ -32,13 +32,6 @@ SIGNAL_REGISTRY = {
         "summary": "Bear-regime rally tests falling 100-DMA and prints a red rejection close below it.",
         "rules": "SPX < SMA200 | SMA100 falling (5d) | High tests SMA100 (within 1.5%) -> Red close < SMA100 (15d cooldown)."
     },
-    "Top_AVWAP_ATH": {
-        "tier": 1, "side": "SHORT", "hold": 42, "default_on": True, "requires_vix": False,
-        "color": "#DC2626", "symbol": "diamond", "size": 12,
-        "label": "♦️ [T1] ATH-AVWAP Reject",
-        "summary": "Bear-regime rally kisses ATH-Anchored VWAP from below and rejects.",
-        "rules": "SPX < SMA200 | High tests ATH-AVWAP (within 1.5%) -> Red close < ATH-AVWAP (15d cooldown)."
-    },
     "Top_RSI50": {
         "tier": 1, "side": "SHORT", "hold": 42, "default_on": True, "requires_vix": False,
         "color": "#E11D48", "symbol": "triangle-down", "size": 12,
@@ -53,19 +46,19 @@ SIGNAL_REGISTRY = {
         "summary": "Bear-regime 50-DMA test with VIX turning back up on rejection.",
         "rules": "SPX < SMA200 | High tests SMA50 -> Red close < SMA50 + VIX up (15d cooldown)."
     },
+    "Sig_Top_VixEpi": {
+        "tier": 1, "side": "SHORT", "hold": 21, "default_on": True, "requires_vix": True,
+        "color": "#C77DFF", "symbol": "triangle-down", "size": 12,
+        "label": "🟣 [T1] VIX + Dyn. Epicenter",
+        "summary": "VIX floor + 10d SPX bounce while auto-detected 60d worst SPDR sector lags (< -1.5%).",
+        "rules": "Bear gate | VIX floor (<=21 or 20d low < 50D) + 10d SPX > +2% & Epicenter 10d RS < -1.5% within 5d."
+    },
     "Bot_VIX_T1": {
         "tier": 1, "side": "LONG", "hold": 21, "default_on": True, "requires_vix": True,
         "color": "#10B981", "symbol": "triangle-up", "size": 12,
         "label": "💎 [T1] VIX Exhaustion T1",
         "summary": "All-weather options-plumbing bottom: VIX/VIX3M inversion + VRP flush rollover.",
         "rules": "(VIX/VIX3M >= 1.05 & VRP >= 10) + (VIX_WICK <= -5% or 5d Armed + VIX down), OR (VIX/VIX3M >= 1.10 & VRP >= 8 & VIX_WICK <= -8%)."
-    },
-    "Bot_3Way_RV22": {
-        "tier": 1, "side": "LONG", "hold": 21, "default_on": True, "requires_vix": True,
-        "color": "#059669", "symbol": "star", "size": 13,
-        "label": "🟢 [T1] 3-Way Major Bottom (RV>=22)",
-        "summary": "High-volatility 3-way confluence bottom gated by RV20 >= 22%.",
-        "rules": "5d confluence of VIX rollover + Stretch (<95% SMA50) + RSI(14) < 35 turn, strictly gated by RV20 >= 22%."
     },
     "Bot_Flow_VRP6": {
         "tier": 1, "side": "LONG", "hold": 21, "default_on": True, "requires_vix": True,
@@ -74,21 +67,35 @@ SIGNAL_REGISTRY = {
         "summary": "Oversold RSI(2) + 2x ATR stretch gated by VRP >= 6 (3.00 PF 21d / 4.39 PF 5-DMA since 1990).",
         "rules": "(DD <= -10% or VIX > 28) & Extreme RSI(2) & (SMA20 - Close >= 2*ATR14) & (VRP >= 6.0) (10d cooldown)."
     },
+    "Bot_RSI14_Turn": {
+        "tier": 1, "side": "LONG", "hold": 42, "default_on": True, "requires_vix": True,
+        "color": "#059669", "symbol": "star", "size": 13,
+        "label": "🟢 [T1] RSI(14) Washout Turn",
+        "summary": "Structural 42d momentum washout: deep RSI(14) <= 30 hooking up with green SPX and red VIX.",
+        "rules": "RSI(14) <= 30 within prior 3d -> RSI(14) hooks up + Green SPX close + Red VIX close (15d cooldown)."
+    },
 
     # --- TIER 2: SECONDARY / STRUCTURAL CONTEXT (OFF BY DEFAULT) ---
+    "Top_AVWAP_ATH": {
+        "tier": 2, "side": "SHORT", "hold": 42, "default_on": False, "requires_vix": False,
+        "color": "#DC2626", "symbol": "diamond", "size": 11,
+        "label": "♦️ [T2] ATH-AVWAP Reject",
+        "summary": "Bear-regime rally kisses ATH-Anchored VWAP from below and rejects.",
+        "rules": "SPX < SMA200 | High tests ATH-AVWAP (within 1.5%) -> Red close < ATH-AVWAP (15d cooldown)."
+    },
+    "Sig_Top_Quiet": {
+        "tier": 2, "side": "SHORT", "hold": 21, "default_on": False, "requires_vix": True,
+        "color": "#FB7185", "symbol": "triangle-down", "size": 11,
+        "label": "🔻 [T2] Quiet Complacency Top",
+        "summary": "Bear gate + RSI(2) >= 80 on compressed range (<= 0.70x ATR) with depressed VIX.",
+        "rules": "Bear gate | RSI(2) >= 80 | Range/ATR <= 0.70 | VIX Z <= -0.50."
+    },
     "Bot_AirPkt": {
-        "tier": 2, "side": "LONG", "hold": 21, "default_on": False, "requires_vix": True,
+        "tier": 2, "side": "LONG", "hold": 5, "default_on": False, "requires_vix": True,
         "color": "#06B6D4", "symbol": "star-diamond", "size": 12,
         "label": "💠 [T2] VIX Bottom + Air Pocket",
-        "summary": "Core VIX bottom firing deep inside the ATH-AVWAP Air Pocket (<= -8%).",
-        "rules": "(Bot_VIX_T1 or Bot_3Way_RV22) AND (SPX / ATH-AVWAP - 1) <= -8.0%."
-    },
-    "Bot_200W_Floor": {
-        "tier": 2, "side": "LONG", "hold": 42, "default_on": False, "requires_vix": False,
-        "color": "#3B82F6", "symbol": "triangle-up", "size": 11,
-        "label": "🔵 [T2] 200W-SMA Policy Floor",
-        "summary": "Policy-pivot floor test at the 200-Week SMA.",
-        "rules": "SPX Low tests/undercuts 200W-SMA (within 1.5%) and closes green above intraday midpoint (20d cooldown)."
+        "summary": "Core VIX/washout bottom firing deep inside the ATH-AVWAP Air Pocket (<= -8%). Best as 5d scalp.",
+        "rules": "(Bot_VIX_T1 or Bot_RSI14_Turn) AND (SPX / ATH-AVWAP - 1) <= -8.0%."
     },
     "Sig_Gen_Bottom": {
         "tier": 2, "side": "LONG", "hold": 42, "default_on": False, "requires_vix": True,
@@ -96,13 +103,6 @@ SIGNAL_REGISTRY = {
         "label": "🟩 [T2] Generational Bottom",
         "summary": "Cycle turn requiring bear retest, VIX & RSI(14) divergence, and peaking macro filter (HY OAS or DXY/2Y).",
         "rules": "Bear 45d + 60d low retest + VIX/RSI divergence + shock-matched macro peak + SPX > SMA10 green day (30d cooldown)."
-    },
-    "Sig_Top_VixEpi": {
-        "tier": 2, "side": "SHORT", "hold": 21, "default_on": False, "requires_vix": True,
-        "color": "#C77DFF", "symbol": "triangle-down", "size": 11,
-        "label": "🟣 [T2] VIX + Dyn. Epicenter",
-        "summary": "VIX floor + 10d SPX bounce while auto-detected 60d worst SPDR sector lags (< -1.5%).",
-        "rules": "Bear gate | VIX floor (<=21 or 20d low < 50D) + 10d SPX > +2% & Epicenter 10d RS < -1.5% within 5d."
     },
     "Sig_VIX_Bottom_T2": {
         "tier": 2, "side": "LONG", "hold": 21, "default_on": False, "requires_vix": True,
@@ -117,8 +117,8 @@ SIGNAL_REGISTRY = {
         "tier": 3, "side": "LONG", "hold": 21, "default_on": False, "requires_vix": True,
         "color": "#9CA3AF", "symbol": "circle", "size": 9,
         "label": "⚪ [T3] 3-Way Low-RV (Audit)",
-        "summary": "Unfiltered 3-way confluence in low vol (RV20 < 22%). Historically weak (0.59 PF).",
-        "rules": "3-way confluence firing while RV20 < 22%. Kept strictly for audit contrast against Bot_3Way_RV22."
+        "summary": "Unfiltered 3-way confluence in low vol (RV20 < 22%).",
+        "rules": "3-way confluence firing while RV20 < 22%."
     },
     "Top_50D_Raw": {
         "tier": 3, "side": "SHORT", "hold": 21, "default_on": False, "requires_vix": False,
@@ -127,26 +127,12 @@ SIGNAL_REGISTRY = {
         "summary": "Raw 50-DMA rejection in bear regime without VIX confirmation (higher whipsaw).",
         "rules": "SPX < SMA200 | High/Close tests SMA50 -> Red rejection close (15d cooldown)."
     },
-    "Sig_Top_Quiet": {
-        "tier": 3, "side": "SHORT", "hold": 21, "default_on": False, "requires_vix": True,
-        "color": "#FB7185", "symbol": "triangle-down", "size": 10,
-        "label": "⚪ [T3] Quiet Complacency Top",
-        "summary": "Bear gate + RSI(2) >= 80 on compressed range (<= 0.70x ATR) with depressed VIX.",
-        "rules": "Bear gate | RSI(2) >= 80 | Range/ATR <= 0.70 | VIX Z <= -0.50."
-    },
     "Sig_Top_CrisisBounce": {
         "tier": 3, "side": "SHORT", "hold": 21, "default_on": False, "requires_vix": True,
         "color": "#E879F9", "symbol": "triangle-down", "size": 10,
         "label": "⚪ [T3] Crisis Vol-Crush Top",
         "summary": "First red close after violent bear bounce where VIX crushes below realized vol (VRP <= -3).",
         "rules": "(SPX < SMA200 or VIX Z <= -1.4) & RSI(2) >= 75 & VRP <= -3 within prior 2d -> Red close."
-    },
-    "Sig_Top_McClellan": {
-        "tier": 3, "side": "SHORT", "hold": 21, "default_on": False, "requires_vix": False,
-        "color": "#FB923C", "symbol": "triangle-down", "size": 10,
-        "label": "⚪ [T3] McClellan Breadth Top",
-        "summary": "Synthetic SPDR sector McClellan Z rolls over from >= +1.4σ on red close inside bear gate.",
-        "rules": "Bear gate | Prior 3d Syn_NYMO_Z >= 1.4 | Syn_NYMO turns down + Red close."
     },
     "Sig_Bot_PanicTurn": {
         "tier": 3, "side": "LONG", "hold": 21, "default_on": False, "requires_vix": True,
@@ -161,13 +147,6 @@ SIGNAL_REGISTRY = {
         "label": "⚪ [T3] Legacy Bear-Rally Squeeze",
         "summary": "Short-term overbought fade (RSI5 >= 70 + BB Z >= 1.05 + VIX Z <= -0.70).",
         "rules": "RSI(5) >= 70 & 20d BB Z >= +1.05 & VIX Z <= -0.70 (21d cooldown)."
-    },
-    "Sig_Top_LiqDrain": {
-        "tier": 3, "side": "SHORT", "hold": 21, "default_on": False, "requires_vix": False,
-        "color": "#FFE66D", "symbol": "triangle-down", "size": 10,
-        "label": "⚪ [T3] Fed Liquidity Drain (10d)",
-        "summary": "Below 200-DMA when Net Fed Liquidity drops > 1.5% over 10d on a down day (RSI14 > 45).",
-        "rules": "SPX < SMA200 | Net_Liq_B 10d pct_change < -1.5% | RSI(14) > 45 | Red close."
     },
     "Sig_Flow_Bounce": {
         "tier": 3, "side": "LONG", "hold": 21, "default_on": False, "requires_vix": False,
@@ -499,10 +478,10 @@ def compute_all_signals(df, sector_df=None, price_only=False, combo_window=5, co
         c_str = ((d["SPX"].shift(1) < d["SMA50"].shift(1) * 0.95) & up_day).rolling(5).max().fillna(0).astype(bool)
         c_rsi = ((d["RSI14"].shift(1) < 35.0) & (d["RSI14"] > d["RSI14"].shift(1)) & up_day).rolling(5).max().fillna(0).astype(bool)
         raw_3way = c_vix & c_str & c_rsi
-        d["Bot_3Way_RV22"]  = debounce(raw_3way & (d["RV20"] >= 22.0), cooldown)
+        rsi14_armed = (d["RSI14"] <= 30.0).rolling(3).max().fillna(0).astype(bool)
+        d["Bot_RSI14_Turn"] = debounce(rsi14_armed & (d["RSI14"] > d["RSI14"].shift(1)) & up_day & vix_dn, 15)
         d["Bot_3Way_LowRV"] = debounce(raw_3way & (d["RV20"] < 22.0), cooldown)
-        d["Bot_AirPkt"]     = debounce((d["Bot_VIX_T1"] | d["Bot_3Way_RV22"]) & d["Air_Pocket_Active"], cooldown)
-        d["Armed_Bot_VIX"]  = arm_t1 & ~d["Bot_VIX_T1"]
+        d["Bot_AirPkt"]     = debounce((d["Bot_VIX_T1"] | d["Bot_RSI14_Turn"]) & d["Air_Pocket_Active"], cooldown)
 
         vix_low = (d["VIX"] <= 21.0) | ((d["VIX"] <= d["VIX"].rolling(20).min()) & (d["VIX"] < d["VIX_DMA50"]))
         r_vix = (gate_bear & vix_low).rolling(combo_window).max().fillna(0).astype(bool)
@@ -542,7 +521,7 @@ def compute_all_signals(df, sector_df=None, price_only=False, combo_window=5, co
     else:
         d["VVIX_Rollover"] = False
         for col in [
-            "Bot_VIX_T1", "Bot_3Way_RV22", "Bot_3Way_LowRV", "Bot_AirPkt", "Armed_Bot_VIX",
+            "Bot_VIX_T1", "Bot_RSI14_Turn", "Bot_3Way_LowRV", "Bot_AirPkt", "Armed_Bot_VIX",
             "Sig_Top_VixEpi", "Sig_Top_Quiet", "Sig_Top_CrisisBounce", "Sig_Bot_PanicTurn",
             "Sig_Top_Squeeze", "Sig_VIX_Bottom_T2", "Sig_Gen_Bottom"
         ]:
@@ -1247,14 +1226,19 @@ def render_dashboard():
                         _chk(vix_dn_n or (vix_wick_val <= -5.0), f"Rollover: VIX Down or Wick ≤ -5% ({_f(vix_wick_val)}%)"),
                         _chk(wick_t1, "Alt Climax: Ratio ≥ 1.10 & VRP ≥ 8 & Wick ≤ -8%"),
                     ]))
+                    
                 with b2:
-                    st.markdown("**🟢 Bot_3Way_RV22**")
+                    rsi14_arm_3d = bool((df["RSI14"].tail(3) <= 30.0).any())
+                    rsi14_hook   = bool(pd.notna(last["RSI14"]) and pd.notna(prev["RSI14"]) and (last["RSI14"] > prev["RSI14"]))
+                    spx_green_n  = bool(last["SPX"] > prev["SPX"])
+                    st.markdown("**🟢 Bot_RSI14_Turn**")
                     st.markdown("\n".join([
-                        _chk(last["RV20"] >= 22.0, f"Vol Gate: RV20 ≥ 22% ({_f(last['RV20'])}%)"),
-                        _chk(c_vix_5d, "VIX Rollover (-3% + Green SPX, 5d)"),
-                        _chk(c_str_5d, "Stretch (< 95% of 50D + Green SPX, 5d)"),
-                        _chk(c_rsi_5d, f"RSI(14) < 35 Hook ({_f(last['RSI14'])}, 5d)"),
+                        _chk(rsi14_arm_3d, f"Armed (3d): RSI(14) ≤ 30 ({_f(last['RSI14'])})"),
+                        _chk(rsi14_hook,   f"RSI(14) Hooking Up ({_f(last['RSI14'])} vs {_f(prev['RSI14'])})"),
+                        _chk(spx_green_n,  "Green SPX Close"),
+                        _chk(vix_dn_n,     f"Red VIX Close ({_f(last['VIX'])} vs {_f(prev['VIX'])})"),
                     ]))
+   
                 with b3:
                     dd_252_t1 = float(last["SPX"] / df["SPX"].tail(252).max() - 1.0)
                     st.markdown("**⚡ Bot_Flow_VRP6**")
@@ -1270,7 +1254,7 @@ def render_dashboard():
                 with s1:
                     st.markdown("**💠 Bot_AirPkt**")
                     st.markdown("\n".join([
-                        _chk(bool(last["Bot_VIX_T1"]) or bool(last["Bot_3Way_RV22"]), "Core Bottom Fired (T1 or 3Way)"),
+                        _chk(bool(last["Bot_VIX_T1"]) or bool(last["Bot_RSI14_Turn"]), "Core Bottom Fired (T1 or 3Way)"),
                         _chk(bool(last["Air_Pocket_Active"]), f"Dist vs ATH-AVWAP ≤ -8% ({_f(last['Dist_AVWAP'], '+.1f')}%)"),
                     ]))
 
