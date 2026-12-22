@@ -441,7 +441,7 @@ def compute_all_signals(df, sector_df=None, price_only=False, combo_window=5, co
         d["Syn_NYMO_Z"]    = np.nan
         current_epi = "N/A"
 
-    for h in [21, 42]:
+    for h in [5, 10, 21, 42]:
         d[f"Ret_{h}d"] = (d["SPX_O"].shift(-(h + 1)) / d["SPX_O"].shift(-1) - 1.0) * 100.0 - COST_BPS
 
     bear_reg   = d["SPX"] < d["SMA200"]
@@ -1507,7 +1507,7 @@ def render_dashboard():
     # ==========================================================================
     with t3:
         st.subheader("Historical Trigger Audit (All Signals — Independent of Chart Toggles)")
-        ac1, ac2 = st.columns([2.2, 1.0])
+        ac1, ac2, ac3 = st.columns([2.0, 0.9, 1.1])
         with ac1:
             audit_sig = st.selectbox(
                 "Audit Any Signal (1998–Present Unmasked, t+1 Open − 10 bps)",
@@ -1515,6 +1515,12 @@ def render_dashboard():
                 format_func=lambda k: f"[Tier {SIGNAL_REGISTRY[k]['tier']} | {SIGNAL_REGISTRY[k]['side']}] {k}"
             )
         with ac2:
+            hold_choice = st.selectbox(
+                "Hold Horizon",
+                options=["Default", "5d", "10d", "21d", "42d"],
+                index=0,
+            )
+        with ac3:
             st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
             bear_only = st.toggle("Bear Markets Only (2000, 2007, 2020, 2022)", value=False)
 
@@ -1522,7 +1528,7 @@ def render_dashboard():
         st.markdown(f"**Summary:** {meta['summary']}  \n**Exact Rules:** `{meta['rules']}`")
 
         sgn = -1.0 if meta["side"] == "SHORT" else 1.0
-        h = meta["hold"]
+        h = meta["hold"] if hold_choice == "Default" else int(hold_choice.replace("d", ""))
         df_audit = hist_df.loc[hist_df.index >= "1998-01-01"]
 
         if bear_only:
