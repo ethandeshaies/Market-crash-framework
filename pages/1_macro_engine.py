@@ -1505,19 +1505,39 @@ def render_dashboard():
     # ==========================================================================
     # TAB 3: FULL SIGNAL AUDIT DROPDOWN & GLOSSARY (ALWAYS INCLUDES ALL SIGNALS)
     # ==========================================================================
-    with t3:
+with t3:
         st.subheader("Historical Trigger Audit (All Signals — Independent of Chart Toggles)")
-        audit_sig = st.selectbox(
-            "Audit Any Signal (1998–Present Unmasked, t+1 Open − 10 bps)",
-            options=list(SIGNAL_REGISTRY.keys()),
-            format_func=lambda k: f"[Tier {SIGNAL_REGISTRY[k]['tier']} | {SIGNAL_REGISTRY[k]['side']}] {k}"
-        )
+        ac1, ac2 = st.columns([2.2, 1.0])
+        with ac1:
+            audit_sig = st.selectbox(
+                "Audit Any Signal (1998–Present Unmasked, t+1 Open − 10 bps)",
+                options=list(SIGNAL_REGISTRY.keys()),
+                format_func=lambda k: f"[Tier {SIGNAL_REGISTRY[k]['tier']} | {SIGNAL_REGISTRY[k]['side']}] {k}"
+            )
+        with ac2:
+            st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
+            bear_only = st.toggle("Bear Markets Only (2000, 2007, 2020, 2022)", value=False)
+
         meta = SIGNAL_REGISTRY[audit_sig]
         st.markdown(f"**Summary:** {meta['summary']}  \n**Exact Rules:** `{meta['rules']}`")
 
         sgn = -1.0 if meta["side"] == "SHORT" else 1.0
         h = meta["hold"]
         df_audit = hist_df.loc[hist_df.index >= "1998-01-01"]
+
+        if bear_only:
+            bear_windows = [
+                ("2000-03-24", "2002-10-09"),  # 2000–2002 Dot-Com
+                ("2007-10-09", "2009-03-09"),  # 2007–2009 GFC
+                ("2020-02-19", "2020-03-23"),  # 2020 COVID Crash
+                ("2022-01-03", "2022-10-12"),  # 2022 Rate Bear
+            ]
+            bear_mask = pd.Series(False, index=df_audit.index)
+            for b_start, b_end in bear_windows:
+                bear_mask |= (df_audit.index >= b_start) & (df_audit.index <= b_end)
+            df_audit = df_audit.loc[bear_mask]
+            st.caption("Filtered to SPX peak-to-trough bear windows: `2000-03-24→2002-10-09`, `2007-10-09→2009-03-09`, `2020-02-19→2020-03-23`, `2022-01-03→2022-10-12`.")
+
         trigs = df_audit[df_audit[audit_sig].fillna(False)].copy()
         trigs["Trade_Ret_%"] = sgn * trigs[f"Ret_{h}d"]
 
@@ -1534,6 +1554,8 @@ def render_dashboard():
             disp.index = disp.index.strftime("%Y-%m-%d")
             disp.columns = ["SPX Close", "RV20 %", "Vol Size", "VIX/VIX3M", f"{h}d Ret % (t+1 Open)"]
             st.dataframe(disp.round(2), width="stretch")
+        else:
+            st.info("No triggers for this signal inside the selected filter window.")
 
         st.divider()
         st.subheader("Complete Signal Glossary")
