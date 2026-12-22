@@ -482,6 +482,7 @@ def compute_all_signals(df, sector_df=None, price_only=False, combo_window=5, co
         d["Bot_RSI14_Turn"] = debounce(rsi14_armed & (d["RSI14"] > d["RSI14"].shift(1)) & up_day & vix_dn, 15)
         d["Bot_3Way_LowRV"] = debounce(raw_3way & (d["RV20"] < 22.0), cooldown)
         d["Bot_AirPkt"]     = debounce((d["Bot_VIX_T1"] | d["Bot_RSI14_Turn"]) & d["Air_Pocket_Active"], cooldown)
+        d["Armed_Bot_VIX"] = arm_t1 & ~d["Bot_VIX_T1"]
 
         vix_low = (d["VIX"] <= 21.0) | ((d["VIX"] <= d["VIX"].rolling(20).min()) & (d["VIX"] < d["VIX_DMA50"]))
         r_vix = (gate_bear & vix_low).rolling(combo_window).max().fillna(0).astype(bool)
