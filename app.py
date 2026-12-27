@@ -9,5 +9,7 @@ pg = st.navigation([
     st.Page("pages/3_bond_exit_radar.py", title="Long-Bond Exit Radar", icon="🛡️"),
     st.Page("pages/gold_engine.py", title="Gold Engine", icon="🪙"),
     st.Page("pages/epicenter_index_comp.py", title="Epicenter vs. Index Comparisons", icon="⚖️"),
+    st.Page("pages/portfolio_engine_tab.py", title="50/20/30 Portfolio Engine", icon="💼"),
+    st.Page("pages/systematic_strategies_tab.py", title="Systematic Strategies", icon="⚙️"),
 ])
 pg.run()
