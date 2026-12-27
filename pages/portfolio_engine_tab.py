@@ -4,6 +4,7 @@ import streamlit as st
 import yfinance as yf
 import pandas as pd
 import numpy as np
+import altair as alt
 from pandas.tseries.holiday import (
     AbstractHolidayCalendar,
     Holiday,
@@ -40,7 +41,7 @@ NYSE_BDAY = CustomBusinessDay(calendar=NYSEHolidayCalendar())
 
 
 def build_rem_trading_days(start_dt: pd.Timestamp, end_dt: pd.Timestamp) -> pd.Series:
-    """Return a Series mapping each NYSE trading day to remaining trading days in its month (incl. itself)."""
+    """Map each NYSE trading day to remaining trading days in its month (incl. itself)."""
     cal = pd.date_range(start_dt, end_dt + pd.offsets.MonthEnd(2), freq=NYSE_BDAY)
     s = pd.Series(cal, index=cal)
     return s.groupby([cal.year, cal.month]).cumcount(ascending=False) + 1
@@ -139,7 +140,7 @@ def load_all_market_data():
         "R_GLD": r_gld,
         "R_ZROZ": r_zroz,
         "Q_IBS": q_ibs_real.combine_first(q_ibs_ndx),
-        "Z_IBS": z_ibs_real,  # NaN pre-ZROZ so IBS overlay stays off until real ETF starts
+        "Z_IBS": z_ibs_real,
         "RF_D": rf_ext_d,
     }, index=ext_days)
 
@@ -400,7 +401,20 @@ def run_portfolio_engine(
         "Sleeve_Q": s_ret_q,
         "Sleeve_G": s_ret_g,
         "Sleeve_Z": s_ret_z,
+        "Q_Close": df["Q_Close"].values,
+        "Q_SMA200": q_sma200.values,
         "Q_State": q_state_held,
+        "G_Close": df["G_Close"].values,
+        "G_SMA210": g_s210,
+        "E_G": e_g,
+        "G_Armed": g_armed_held,
+        "Z_Close": df["Z_Close"].values,
+        "Z_SMA210": z_s210,
+        "E_Z": e_z,
+        "Z_Anc": z_anc_held,
+        "Z_Last5": is_last5_hist,
+        "Z_Step": z_step_held,
+        "Z_Dip": z_dip_held,
         "W_Q": W[:, 0],
         "W_G": W[:, 1],
         "W_Z": W[:, 2],
@@ -423,6 +437,50 @@ def calc_metrics(ret_s: pd.Series, rf_s: pd.Series):
     dd = (eq / eq.cummax() - 1.0).min() * 100.0
     calmar = cagr / abs(dd) if dd < 0 else np.inf
     return {"CAGR%": cagr, "Vol%": vol, "Sharpe": sharpe, "MaxDD%": dd, "Calmar": calmar}
+
+
+# ==============================================================================
+# INTERACTIVE ALTAIR SLEEVE CHART WITH ENTRANCE & EXIT MARKERS
+# ==============================================================================
+def build_sleeve_signal_chart(price_df: pd.DataFrame, events_df: pd.DataFrame, sma_label: str, color_map: dict, shape_map: dict, use_log: bool = True):
+    y_scale = alt.Scale(type="log", zero=False) if use_log else alt.Scale(zero=False)
+
+    base = alt.Chart(price_df).encode(x=alt.X("Date:T", title=None))
+
+    price_line = base.mark_line(color="#E2E8F0", strokeWidth=1.6).encode(
+        y=alt.Y("Price:Q", scale=y_scale, title="Price"),
+        tooltip=[alt.Tooltip("Date:T", format="%Y-%m-%d"), alt.Tooltip("Price:Q", format=",.2f")],
+    )
+
+    sma_line = base.mark_line(color="#94A3B8", strokeDash=[4, 4], strokeWidth=1.2, opacity=0.8).encode(
+        y=alt.Y("SMA:Q", scale=y_scale),
+        tooltip=[alt.Tooltip("Date:T", format="%Y-%m-%d"), alt.Tooltip("SMA:Q", title=sma_label, format=",.2f")],
+    )
+
+    if events_df.empty:
+        return (price_line + sma_line).properties(height=340).interactive()
+
+    domain = list(color_map.keys())
+    colors = [color_map[k] for k in domain]
+    shapes = [shape_map[k] for k in domain]
+
+    markers = (
+        alt.Chart(events_df)
+        .mark_point(filled=True, size=95, opacity=0.95, stroke="#0F172A", strokeWidth=0.6)
+        .encode(
+            x="Date:T",
+            y=alt.Y("Price:Q", scale=y_scale),
+            color=alt.Color("Signal:N", scale=alt.Scale(domain=domain, range=colors), legend=alt.Legend(orient="top", title=None)),
+            shape=alt.Shape("Signal:N", scale=alt.Scale(domain=domain, range=shapes), legend=alt.Legend(orient="top", title=None)),
+            tooltip=[
+                alt.Tooltip("Date:T", format="%Y-%m-%d"),
+                alt.Tooltip("Signal:N"),
+                alt.Tooltip("Price:Q", format=",.2f"),
+            ],
+        )
+    )
+
+    return (price_line + sma_line + markers).properties(height=360).interactive()
 
 
 # ==============================================================================
@@ -452,9 +510,10 @@ def render_portfolio_engine_tab():
     # Live EOD Order Ticket ALWAYS uses pure Real ETFs
     hist_real, diag = run_portfolio_engine(df_real, base_w=base_w, recycle_pct=rec_pct, max_cap=max_cap)
 
-    sub_live, sub_bt, sub_log, sub_arch = st.tabs([
+    sub_live, sub_bt, sub_sleeves, sub_log, sub_arch = st.tabs([
         "Live EOD Order Ticket",
         "Backtest & Performance",
+        "Sleeve Charts & Signal Glossary",
         "Recent Signal Log",
         "Research Archive & Graveyard",
     ])
@@ -572,7 +631,179 @@ def render_portfolio_engine_tab():
         st.dataframe(corr, use_container_width=True)
 
     # --------------------------------------------------------------------------
-    # SUB-TAB 3: RECENT SIGNAL LOG
+    # SUB-TAB 3: SLEEVE CHARTS (ENTRANCES & EXITS) + SIGNAL GLOSSARY
+    # --------------------------------------------------------------------------
+    with sub_sleeves:
+        sc1, sc2 = st.columns([3, 1])
+        zoom = sc1.radio(
+            "Chart Window (scroll/drag on any chart to zoom further)",
+            ["Last 2 Years", "2020–Present", "Real ETFs (2010–Present)", "Extended Proxy (2000–Present)"],
+            index=1,
+            horizontal=True,
+        )
+        use_log = sc2.checkbox("Log Price Scale", value=True)
+
+        if zoom == "Extended Proxy (2000–Present)":
+            h_vis, _ = run_portfolio_engine(
+                df_ext, base_w=base_w, recycle_pct=rec_pct, max_cap=max_cap, eval_start_date="2000-01-01"
+            )
+        elif zoom == "Real ETFs (2010–Present)":
+            h_vis = hist_real
+        elif zoom == "2020–Present":
+            h_vis = hist_real.loc["2020-01-01":]
+        else:
+            h_vis = hist_real.iloc[-504:]
+
+        # --- CHART 1: QQQ CLEANSTACK ---
+        qm = calc_metrics(h_vis["Sleeve_Q"], h_vis["RF_D"])
+        st.markdown(f"### 1. Equities — QQQ CleanStack (`{qm['CAGR%']:.1f}%` CAGR | `{qm['Sharpe']:.2f}` Sharpe | `{qm['MaxDD%']:.1f}%` MaxDD)")
+        q_prev = h_vis["Q_State"].shift(1)
+        q_chg = h_vis[h_vis["Q_State"] != q_prev].iloc[1:]
+        q_ev = pd.DataFrame({
+            "Date": q_chg.index,
+            "Price": q_chg["Q_Close"].values,
+            "Signal": q_chg["Q_State"].map({
+                2: "Enter 2x QLD",
+                1: "Enter 1x QQQ (Vol Throttle)",
+                0: "Exit to Cash (SGOV)",
+                -1: "Enter -1x PSQ (Short)",
+            }).values,
+        })
+        q_px_df = pd.DataFrame({"Date": h_vis.index, "Price": h_vis["Q_Close"].values, "SMA": h_vis["Q_SMA200"].values})
+        st.altair_chart(
+            build_sleeve_signal_chart(
+                q_px_df,
+                q_ev,
+                sma_label="200D SMA",
+                color_map={
+                    "Enter 2x QLD": "#22C55E",
+                    "Enter 1x QQQ (Vol Throttle)": "#38BDF8",
+                    "Exit to Cash (SGOV)": "#F59E0B",
+                    "Enter -1x PSQ (Short)": "#EF4444",
+                },
+                shape_map={
+                    "Enter 2x QLD": "triangle-up",
+                    "Enter 1x QQQ (Vol Throttle)": "triangle-up",
+                    "Exit to Cash (SGOV)": "circle",
+                    "Enter -1x PSQ (Short)": "triangle-down",
+                },
+                use_log=use_log,
+            ),
+            use_container_width=True,
+        )
+
+        # --- CHART 2: GLD BLEND+ARMED ---
+        gm = calc_metrics(h_vis["Sleeve_G"], h_vis["RF_D"])
+        st.markdown(f"### 2. Gold — GLD Blend+Armed (`{gm['CAGR%']:.1f}%` CAGR | `{gm['Sharpe']:.2f}` Sharpe | `{gm['MaxDD%']:.1f}%` MaxDD)")
+        g_prev_e = h_vis["E_G"].shift(1)
+        g_prev_a = h_vis["G_Armed"].shift(1, fill_value=False)
+        g_events = []
+        for dt, row in h_vis.iloc[1:].iterrows():
+            pe, pa = g_prev_e.loc[dt], g_prev_a.loc[dt]
+            if row["G_Armed"] and not pa:
+                g_events.append({"Date": dt, "Price": row["G_Close"], "Signal": "Gold_Armed 21d Override"})
+            elif row["E_G"] > pe + 1e-6:
+                g_events.append({"Date": dt, "Price": row["G_Close"], "Signal": "Scale Up / Enter Trend"})
+            elif row["E_G"] < pe - 1e-6:
+                lbl = "Exit to Cash (SGOV)" if row["E_G"] <= 1e-6 else "Scale Down Trend"
+                g_events.append({"Date": dt, "Price": row["G_Close"], "Signal": lbl})
+        g_ev = pd.DataFrame(g_events) if g_events else pd.DataFrame(columns=["Date", "Price", "Signal"])
+        g_px_df = pd.DataFrame({"Date": h_vis.index, "Price": h_vis["G_Close"].values, "SMA": h_vis["G_SMA210"].values})
+        st.altair_chart(
+            build_sleeve_signal_chart(
+                g_px_df,
+                g_ev,
+                sma_label="210D SMA",
+                color_map={
+                    "Scale Up / Enter Trend": "#22C55E",
+                    "Gold_Armed 21d Override": "#FACC15",
+                    "Scale Down Trend": "#F59E0B",
+                    "Exit to Cash (SGOV)": "#EF4444",
+                },
+                shape_map={
+                    "Scale Up / Enter Trend": "triangle-up",
+                    "Gold_Armed 21d Override": "diamond",
+                    "Scale Down Trend": "triangle-down",
+                    "Exit to Cash (SGOV)": "circle",
+                },
+                use_log=use_log,
+            ),
+            use_container_width=True,
+        )
+
+        # --- CHART 3: ZROZ FULL STACK ---
+        zm = calc_metrics(h_vis["Sleeve_Z"], h_vis["RF_D"])
+        st.markdown(f"### 3. Bonds — ZROZ Full Stack (`{zm['CAGR%']:.1f}%` CAGR | `{zm['Sharpe']:.2f}` Sharpe | `{zm['MaxDD%']:.1f}%` MaxDD)")
+        z_prev_e = h_vis["E_Z"].shift(1)
+        z_events = []
+        for dt, row in h_vis.iloc[1:].iterrows():
+            pe = z_prev_e.loc[dt]
+            if row["E_Z"] > pe + 1e-6:
+                if row["Z_Dip"]:
+                    lbl = "OS Dip-Buy (IBS/RSI2)"
+                elif row["Z_Last5"] and row["Z_Anc"] == 0:
+                    lbl = "Last 5d Flow Entry"
+                else:
+                    lbl = "Enter 10M Trend"
+                z_events.append({"Date": dt, "Price": row["Z_Close"], "Signal": lbl})
+            elif row["E_Z"] < pe - 1e-6:
+                lbl = "OB Step-Out (IBS/RSI2)" if row["Z_Step"] else "Exit to Cash (SGOV)"
+                z_events.append({"Date": dt, "Price": row["Z_Close"], "Signal": lbl})
+        z_ev = pd.DataFrame(z_events) if z_events else pd.DataFrame(columns=["Date", "Price", "Signal"])
+        z_px_df = pd.DataFrame({"Date": h_vis.index, "Price": h_vis["Z_Close"].values, "SMA": h_vis["Z_SMA210"].values})
+        st.altair_chart(
+            build_sleeve_signal_chart(
+                z_px_df,
+                z_ev,
+                sma_label="210D SMA",
+                color_map={
+                    "Enter 10M Trend": "#22C55E",
+                    "Last 5d Flow Entry": "#38BDF8",
+                    "OS Dip-Buy (IBS/RSI2)": "#A855F7",
+                    "OB Step-Out (IBS/RSI2)": "#F59E0B",
+                    "Exit to Cash (SGOV)": "#EF4444",
+                },
+                shape_map={
+                    "Enter 10M Trend": "triangle-up",
+                    "Last 5d Flow Entry": "diamond",
+                    "OS Dip-Buy (IBS/RSI2)": "triangle-up",
+                    "OB Step-Out (IBS/RSI2)": "triangle-down",
+                    "Exit to Cash (SGOV)": "circle",
+                },
+                use_log=use_log,
+            ),
+            use_container_width=True,
+        )
+
+        # --- SIGNAL GLOSSARY ---
+        st.divider()
+        st.markdown("## Signal & Trigger Glossary")
+        st.markdown("""
+#### Sleeve 1: Equities — QQQ CleanStack (`50%` Base)
+* **Enter 2x QLD (Green ▲):** `QQQ Close > 200D SMA` **AND** `QQQ 20D Realized Vol <= 25%` (calm bull market).
+* **Enter 1x QQQ — Vol Throttle (Blue ▲):** `QQQ Close > 200D SMA` **AND** `QQQ 20D Realized Vol > 25%` (de-levers from 2x to 1x during choppy bull markets).
+* **Exit to Cash — SGOV (Orange ●):** `QQQ Close <= 200D SMA` (bear regime protection).
+* **Enter -1x PSQ — Tactical Short (Red ▼):** Overrides the anchor into `-1x PSQ` when **either** exhaustion trigger fires at the close:
+  1. **Dispersion Exhaustion:** `(QQQ / SPY 5-day return > +2.0%)` AND `QQQ RSI(2) >= 90` AND `QQQ IBS >= 0.70`.
+  2. **Post-OPEX Exhaustion:** Within 1–5 trading days after Monthly OPEX (3rd Friday) AND `QQQ RSI(2) >= 90` AND `QQQ IBS >= 0.80`.
+  * **Short Exit:** Covers `PSQ` and returns to the anchor state when `QQQ Close < 3D SMA` (or after a 10-trading-day max hold).
+
+#### Sleeve 2: Gold — GLD Blend+Armed (`20%` Base)
+* **Scale Up / Enter Trend (Green ▲) & Scale Down / Exit (Orange ▼ / Red ●):** Evaluated on the **final NYSE trading day of each month** (held all next month). Sleeve weight equals the average (`0%`, `33.3%`, `66.7%`, or `100%`) of three binary rules: `GLD 126d return > 0`, `GLD Close > 210D SMA`, and `GLD 252d return > 0`.
+* **Gold_Armed 21d Override (Yellow ◆):** Fires when `((GLD Close < 50D SMA) OR (GLD 10d return <= -3.0%))` **AND** `(^GVZ / 50D SMA of ^GVZ >= 1.25)` **AND** `(^GVZ - GLD 20D Realized Vol >= 4.0)`. Overrides Gold to `100%` of its sleeve weight for 21 trading days to capture options-panic reversals.
+
+#### Sleeve 3: Bonds — ZROZ Full Stack (`30%` Base)
+* **Enter 10M Trend (Green ▲) / Exit to Cash (Red ●):** Evaluated on the **final NYSE trading day of each month**. Holds `100%` of sleeve if `ZROZ Close > 210D SMA`, else `0%` (`SGOV`).
+* **Last 5d Flow Entry (Blue ◆):** Holds `100%` `ZROZ` during the final 5 NYSE trading days of every calendar month to capture institutional index-extension buying.
+* **OS Dip-Buy — IBS/RSI(2) (Purple ▲):** Overrides to `100%` `ZROZ` when `ZROZ IBS <= 0.15` **AND** `ZROZ RSI(2) <= 10`. Exits back to baseline when `ZROZ IBS > 0.75`.
+* **OB Step-Out — IBS/RSI(2) (Orange ▼):** Overrides to `0%` (`SGOV`) when `ZROZ IBS >= 0.85` **AND** `ZROZ RSI(2) >= 90`. Exits back to baseline when `ZROZ Close < 3D SMA`.
+
+#### Portfolio-Level Sizing Rule
+* **100% Capped Idle-Cash Recycling (`60%` Hard Cap):** Whenever any sleeve is partially or fully in cash, `100%` of that idle cash is redeployed pro-rata into whichever sleeves are currently active, capped at **60% max weight** per sleeve. Any remaining cash sits in `SGOV`.
+        """)
+
+    # --------------------------------------------------------------------------
+    # SUB-TAB 4: RECENT SIGNAL LOG
     # --------------------------------------------------------------------------
     with sub_log:
         st.markdown("#### Last 25 Trading Days — Realized Sleeve Weights & Cash Buffer")
@@ -585,7 +816,7 @@ def render_portfolio_engine_tab():
         st.dataframe(recent, use_container_width=True)
 
     # --------------------------------------------------------------------------
-    # SUB-TAB 4: BUILT-IN RESEARCH ARCHIVE & GRAVEYARD
+    # SUB-TAB 5: BUILT-IN RESEARCH ARCHIVE & GRAVEYARD
     # --------------------------------------------------------------------------
     with sub_arch:
         st.markdown("""
