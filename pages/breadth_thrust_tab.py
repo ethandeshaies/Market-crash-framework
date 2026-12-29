@@ -1,4 +1,4 @@
-# pages/systematic_strategies_tab.py
+# pages/breadth_thrust_tab.py
 import streamlit as st
 import pandas as pd
 import numpy as np
