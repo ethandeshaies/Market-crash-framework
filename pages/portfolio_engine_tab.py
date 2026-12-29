@@ -1,565 +1,998 @@
+import io
+import urllib.request
 import numpy as np
 import pandas as pd
 import yfinance as yf
 import streamlit as st
-import plotly.graph_objects as go
-from plotly.subplots import make_subplots
+import altair as alt
 from pandas.tseries.holiday import (
-    AbstractHolidayCalendar, Holiday, nearest_workday,
-    USMartinLutherKingJr, USPresidentsDay, GoodFriday,
-    USMemorialDay, USLaborDay, USThanksgivingDay,
+    AbstractHolidayCalendar,
+    Holiday,
+    nearest_workday,
+    USMartinLutherKingJr,
+    USPresidentsDay,
+    GoodFriday,
+    USMemorialDay,
+    USLaborDay,
+    USThanksgivingDay,
 )
 from pandas.tseries.offsets import CustomBusinessDay
 
-# ==============================================================================
-# 1. PAGE CONFIG & CALENDAR
-# ==============================================================================
-st.set_page_config(
-    page_title="Multi-Asset Tactical Engine (50/15/25/10)",
-    page_icon="📈",
-    layout="wide",
-)
 
-class NYSECal(AbstractHolidayCalendar):
+# ==============================================================================
+# NYSE MARKET HOLIDAY CALENDAR
+# ==============================================================================
+class NYSEHolidayCalendar(AbstractHolidayCalendar):
     rules = [
         Holiday("NewYearsDay", month=1, day=1, observance=nearest_workday),
-        USMartinLutherKingJr, USPresidentsDay, GoodFriday, USMemorialDay,
+        USMartinLutherKingJr,
+        USPresidentsDay,
+        GoodFriday,
+        USMemorialDay,
         Holiday("Juneteenth", month=6, day=19, observance=nearest_workday, start_date="2022-01-01"),
         Holiday("IndependenceDay", month=7, day=4, observance=nearest_workday),
-        USLaborDay, USThanksgivingDay,
+        USLaborDay,
+        USThanksgivingDay,
         Holiday("Christmas", month=12, day=25, observance=nearest_workday),
     ]
 
-NYSE_BDAY = CustomBusinessDay(calendar=NYSECal())
 
-BASE_WEIGHTS = np.array([0.50, 0.15, 0.25, 0.10])
-CAP_PRESETS = {
-    "65 / 45 / 35 / 30 (Default — 27-Yr Winner)": np.array([0.65, 0.45, 0.35, 0.30]),
-    "70 / 60 / 35 / 30 (Aggressive Modern)":      np.array([0.70, 0.60, 0.35, 0.30]),
-    "60 / 45 / 35 / 30 (Conservative)":           np.array([0.60, 0.45, 0.35, 0.30]),
-}
+NYSE_BDAY = CustomBusinessDay(calendar=NYSEHolidayCalendar())
 
-# ==============================================================================
-# 2. DATA & SIGNAL HELPERS
-# ==============================================================================
-@st.cache_data(ttl=1800, show_spinner="Fetching live market data from Yahoo Finance...")
-def load_market_data(start_date="2018-01-01"):
-    tkrs = ["QQQ", "QLD", "PSQ", "SPY", "GLD", "ZROZ", "DBMF", "SGOV", "^VIX", "^VIX3M", "^IRX"]
-    raw = yf.download(tkrs, start=start_date, auto_adjust=True, progress=False)
-    C = raw["Close"].copy()
-    H = raw["High"].copy()
-    L = raw["Low"].copy()
-    for df in (C, H, L):
-        df.index = pd.to_datetime(df.index).tz_localize(None).normalize()
-    return C, H, L
 
-def calc_rsi(s: pd.Series, n: int = 2) -> pd.Series:
-    d = s.diff()
-    g = d.clip(lower=0).ewm(alpha=1 / n, min_periods=n, adjust=False).mean()
-    l = (-d.clip(upper=0)).ewm(alpha=1 / n, min_periods=n, adjust=False).mean()
-    return 100.0 - (100.0 / (1.0 + g / l.replace(0, np.nan)))
+def build_rem_trading_days(start_dt: pd.Timestamp, end_dt: pd.Timestamp) -> pd.Series:
+    """Map each NYSE trading day to remaining trading days in its month (incl. itself)."""
+    cal = pd.date_range(start_dt, end_dt + pd.offsets.MonthEnd(2), freq=NYSE_BDAY)
+    s = pd.Series(cal, index=cal)
+    return s.groupby([cal.year, cal.month]).cumcount(ascending=False) + 1
 
-def recycle_w(raw_w: np.ndarray, caps: np.ndarray, rec_pct: float = 1.0) -> np.ndarray:
-    if rec_pct <= 0 or raw_w.sum() <= 1e-9:
-        return raw_w.copy()
-    wt = raw_w.copy()
-    idle = max(0.0, 1.0 - wt.sum()) * rec_pct
-    for _ in range(3):
-        room = np.where(wt > 1e-9, np.maximum(0.0, caps - wt), 0.0)
-        if idle <= 1e-9 or room.sum() <= 1e-9:
-            break
-        act = np.where(room > 1e-9, wt, 0.0)
-        add = np.minimum(room, idle * (act / act.sum()))
-        wt += add
-        idle = max(0.0, idle - add.sum())
-    return wt
-
-def calc_perf_metrics(ret: pd.Series, rf: pd.Series) -> dict:
-    yrs = len(ret) / 252.0
-    eq = (1.0 + ret).cumprod()
-    cagr = (eq.iloc[-1] ** (1.0 / yrs) - 1.0) * 100.0
-    vol = ret.std(ddof=1) * np.sqrt(252) * 100.0
-    sh = ((ret - rf).mean() / (ret - rf).std(ddof=1)) * np.sqrt(252)
-    dd = (eq / eq.cummax() - 1.0).min() * 100.0
-    return {
-        "CAGR%": round(cagr, 2),
-        "Vol%": round(vol, 1),
-        "Sharpe": round(sh, 2),
-        "MaxDD%": round(dd, 1),
-        "Calmar": round(cagr / abs(dd), 2) if dd != 0 else 0.0,
-    }
 
 def chk(flag: bool) -> str:
     return "✅" if bool(flag) else "⬜"
 
+
 # ==============================================================================
-# 3. CORE ENGINE COMPUTATION (BACKTEST + LIVE EOD NEXT-SESSION TARGETS)
+# DATA & INDICATOR HELPERS (SINGLE CACHED DOWNLOAD FOR BOTH ERAS)
 # ==============================================================================
-def run_engine(C: pd.DataFrame, H: pd.DataFrame, L: pd.DataFrame, caps: np.ndarray):
-    core_cols = ["QQQ", "QLD", "PSQ", "SPY", "GLD", "ZROZ", "^VIX", "^VIX3M"]
-    days = C[core_cols].dropna().index
-    c, h, l = C.reindex(days), H.reindex(days), L.reindex(days)
-    n = len(days)
+@st.cache_data(ttl=900, show_spinner="Fetching live ETF & 1998–Present proxy data...")
+def load_all_market_data():
+    tickers = [
+        "^NDX", "QQQ", "QLD", "PSQ", "SPY", "GC=F", "GLD",
+        "VUSTX", "TLT", "ZROZ", "AQMIX", "DBMF", "SGOV",
+        "^VIX", "^VIX3M", "^IRX",
+    ]
+    raw = yf.download(tickers, start="1998-01-01", auto_adjust=True, progress=False)
+    if raw.empty:
+        raise RuntimeError("Yahoo Finance returned empty data. Please refresh.")
 
-    rf_ann = c["^IRX"].ffill().bfill().fillna(0.0).values / 100.0
-    rf_d = (1.0 + rf_ann) ** (1.0 / 252.0) - 1.0
-    rf_ser = pd.Series(rf_d, index=days)
+    close = raw["Close"].copy()
+    high = raw["High"].copy()
+    low = raw["Low"].copy()
+    for tbl in (close, high, low):
+        tbl.index = pd.to_datetime(tbl.index).tz_localize(None).normalize()
 
-    rq   = c["QQQ"].pct_change(fill_method=None).fillna(0.0)
-    rq2  = c["QLD"].pct_change(fill_method=None).fillna(0.0)
-    rps  = c["PSQ"].pct_change(fill_method=None).fillna(0.0)
-    rspy = c["SPY"].pct_change(fill_method=None).fillna(0.0)
-    rg   = c["GLD"].pct_change(fill_method=None).fillna(0.0)
-    rz   = c["ZROZ"].pct_change(fill_method=None).fillna(0.0)
-    rmf  = c["DBMF"].pct_change(fill_method=None).fillna(rf_ser)
+    # Optional 1998–2000 spot gold bridge from Stooq (3s timeout so cloud never hangs)
+    xau_c = pd.Series(np.nan, index=close.index)
+    try:
+        req = urllib.request.Request(
+            "https://stooq.com/q/d/l/?s=xauusd&i=d",
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            stooq = pd.read_csv(io.BytesIO(resp.read()), parse_dates=["Date"]).set_index("Date")
+            stooq.index = stooq.index.tz_localize(None).normalize()
+            xau_c = stooq["Close"].reindex(close.index).ffill()
+    except Exception:
+        pass
 
-    # NYSE Trading-Day Month-End Countdown
-    cal = pd.date_range(days[0], days[-1] + pd.offsets.MonthEnd(2), freq=NYSE_BDAY)
-    rem_cal = pd.Series(cal, index=cal).groupby([cal.year, cal.month]).cumcount(ascending=False) + 1
-    rem_arr = rem_cal.reindex(days, method="bfill").fillna(99).values
+    # 1. REAL-ETF DATAFRAME (2009-11-04 -> Present)
+    real_days = close[["QQQ", "QLD", "PSQ", "SPY", "GLD", "ZROZ", "^VIX", "^VIX3M"]].dropna().index
+    c_r, h_r, l_r = close.loc[real_days], high.loc[real_days], low.loc[real_days]
+    rf_real = c_r["^IRX"].ffill().bfill().fillna(0.0).values / 100.0
+    rf_real_d = (1.0 + rf_real) ** (1.0 / 252.0) - 1.0
+    rf_real_s = pd.Series(rf_real_d, index=real_days)
+
+    r_mf_real = (
+        c_r["DBMF"].pct_change(fill_method=None)
+        .combine_first(c_r["AQMIX"].pct_change(fill_method=None))
+        .fillna(rf_real_s)
+    )
+    sgov_px = float(close["SGOV"].dropna().iloc[-1]) if "SGOV" in close and not close["SGOV"].dropna().empty else 100.50
+
+    df_real = pd.DataFrame({
+        "Q_Close": c_r["QQQ"],
+        "QLD": c_r["QLD"],
+        "PSQ": c_r["PSQ"],
+        "SPY": c_r["SPY"],
+        "G_Close": c_r["GLD"],
+        "Z_Close": c_r["ZROZ"],
+        "MF_Close": (1.0 + r_mf_real).cumprod() * 100.0,
+        "DBMF_Px": c_r["DBMF"].ffill(),
+        "VIX": c_r["^VIX"],
+        "VIX_High": h_r["^VIX"],
+        "VIX_Rat": c_r["^VIX"] / c_r["^VIX3M"],
+        "R_QQQ": c_r["QQQ"].pct_change(fill_method=None).fillna(0.0),
+        "R_QLD": c_r["QLD"].pct_change(fill_method=None).fillna(0.0),
+        "R_PSQ": c_r["PSQ"].pct_change(fill_method=None).fillna(0.0),
+        "R_SPY": c_r["SPY"].pct_change(fill_method=None).fillna(0.0),
+        "R_GLD": c_r["GLD"].pct_change(fill_method=None).fillna(0.0),
+        "R_ZROZ": c_r["ZROZ"].pct_change(fill_method=None).fillna(0.0),
+        "R_MF": r_mf_real,
+        "Q_IBS": (c_r["QQQ"] - l_r["QQQ"]) / (h_r["QQQ"] - l_r["QQQ"]).replace(0, np.nan),
+        "Z_IBS": (c_r["ZROZ"] - l_r["ZROZ"]) / (h_r["ZROZ"] - l_r["ZROZ"]).replace(0, np.nan),
+        "RF_D": rf_real_d,
+    }, index=real_days)
+
+    # 2. EXTENDED PROXY DATAFRAME (1998-01-02 -> Present; eval starts 2000-01-01)
+    ext_days = close[["^NDX", "SPY", "^VIX"]].dropna().index
+    c_e, h_e, l_e = close.loc[ext_days], high.loc[ext_days], low.loc[ext_days]
+    xau_ext = xau_c.reindex(ext_days).ffill()
+
+    rf_ext_ann = c_e["^IRX"].ffill().bfill().fillna(0.0).values / 100.0
+    rf_ext_d = (1.0 + rf_ext_ann) ** (1.0 / 252.0) - 1.0
+    rf_ext_s = pd.Series(rf_ext_d, index=ext_days)
+
+    r_qqq = c_e["QQQ"].pct_change(fill_method=None).combine_first(c_e["^NDX"].pct_change(fill_method=None)).fillna(0.0)
+    r_qld = c_e["QLD"].pct_change(fill_method=None).combine_first(2.0 * r_qqq - rf_ext_s - (0.0095 / 252.0)).fillna(0.0)
+    r_psq = c_e["PSQ"].pct_change(fill_method=None).combine_first(-1.0 * r_qqq + rf_ext_s - (0.0095 / 252.0)).fillna(0.0)
+    r_gld = (
+        c_e["GLD"].pct_change(fill_method=None)
+        .combine_first(c_e["GC=F"].pct_change(fill_method=None))
+        .combine_first(xau_ext.pct_change(fill_method=None))
+        .fillna(0.0)
+    )
+    r_z_syn = (rf_ext_s + 1.55 * (c_e["TLT"].pct_change(fill_method=None) - rf_ext_s)).combine_first(
+        rf_ext_s + 1.75 * (c_e["VUSTX"].pct_change(fill_method=None) - rf_ext_s)
+    )
+    r_zroz = c_e["ZROZ"].pct_change(fill_method=None).combine_first(r_z_syn).fillna(0.0)
+    r_mf_ext = (
+        c_e["DBMF"].pct_change(fill_method=None)
+        .combine_first(c_e["AQMIX"].pct_change(fill_method=None))
+        .fillna(rf_ext_s)
+    )
+
+    q_ibs_ext = (
+        (c_e["QQQ"] - l_e["QQQ"]) / (h_e["QQQ"] - l_e["QQQ"]).replace(0, np.nan)
+    ).combine_first(
+        (c_e["^NDX"] - l_e["^NDX"]) / (h_e["^NDX"] - l_e["^NDX"]).replace(0, np.nan)
+    )
+    z_ibs_ext = (
+        (c_e["ZROZ"] - l_e["ZROZ"]) / (h_e["ZROZ"] - l_e["ZROZ"]).replace(0, np.nan)
+    ).combine_first(
+        (c_e["TLT"] - l_e["TLT"]) / (h_e["TLT"] - l_e["TLT"]).replace(0, np.nan)
+    )
+    vix_rat_ext = (c_e["^VIX"] / c_e["^VIX3M"]).combine_first(c_e["^VIX"] / c_e["^VIX"].rolling(63).mean())
+
+    df_ext = pd.DataFrame({
+        "Q_Close": (1.0 + r_qqq).cumprod() * 100.0,
+        "SPY": c_e["SPY"],
+        "G_Close": (1.0 + r_gld).cumprod() * 100.0,
+        "Z_Close": (1.0 + r_zroz).cumprod() * 100.0,
+        "MF_Close": (1.0 + r_mf_ext).cumprod() * 100.0,
+        "VIX": c_e["^VIX"],
+        "VIX_High": h_e["^VIX"],
+        "VIX_Rat": vix_rat_ext,
+        "R_QQQ": r_qqq,
+        "R_QLD": r_qld,
+        "R_PSQ": r_psq,
+        "R_SPY": c_e["SPY"].pct_change(fill_method=None).fillna(0.0),
+        "R_GLD": r_gld,
+        "R_ZROZ": r_zroz,
+        "R_MF": r_mf_ext,
+        "Q_IBS": q_ibs_ext,
+        "Z_IBS": z_ibs_ext,
+        "RF_D": rf_ext_d,
+    }, index=ext_days)
+
+    return df_real, df_ext, sgov_px
+
+
+def calc_rsi(series: pd.Series, period: int = 2) -> pd.Series:
+    delta = series.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
+    return 100.0 - (100.0 / (1.0 + gain / loss.replace(0, np.nan)))
+
+
+def recycle_weights_row(raw_w: np.ndarray, recycle_pct: float, caps: np.ndarray) -> np.ndarray:
+    """Redistribute recycle_pct of idle cash pro-rata into active sleeves up to per-sleeve caps."""
+    if recycle_pct <= 0.0 or raw_w.sum() <= 1e-9:
+        return raw_w.copy()
+    wt = raw_w.copy()
+    idle = max(0.0, 1.0 - wt.sum()) * recycle_pct
+    for _ in range(3):
+        room = np.where(wt > 1e-9, np.maximum(0.0, caps - wt), 0.0)
+        if idle <= 1e-9 or room.sum() <= 1e-9:
+            break
+        active_w = np.where(room > 1e-9, wt, 0.0)
+        add = np.minimum(room, idle * (active_w / active_w.sum()))
+        wt += add
+        idle = max(0.0, idle - add.sum())
+    return wt
+
+
+# ==============================================================================
+# CORE 4-SLEEVE ENGINE (HISTORICAL BACKTEST + LIVE NEXT-SESSION SIGNAL)
+# ==============================================================================
+def run_portfolio_engine(
+    df: pd.DataFrame,
+    base_w=(0.50, 0.15, 0.25, 0.10),
+    caps=(0.65, 0.45, 0.35, 0.30),
+    recycle_pct=1.00,
+    slip_bps=5.0,
+    eval_start_date=None,
+):
+    dates = df.index
+    n_b = len(df)
+    w_warm = 252
+
+    r_qqq = df["R_QQQ"].values
+    r_qld = df["R_QLD"].values
+    r_psq = df["R_PSQ"].values
+    r_spy = df["R_SPY"].values
+    r_gld = df["R_GLD"].values
+    r_zroz = df["R_ZROZ"].values
+    r_mf = df["R_MF"].values
+    rf_d = df["RF_D"].values
+
+    rem_cal = build_rem_trading_days(dates[0], dates[-1])
+    rem_days_arr = rem_cal.reindex(dates, method="bfill").fillna(99).values
+    next_bday = dates[-1] + NYSE_BDAY
+    next_rem_days = int(rem_cal.get(next_bday, 99))
 
     # --------------------------------------------------------------------------
-    # SLEEVE 1: QQQ CLEANSTACK + Bot_VIX_T1
+    # SLEEVE 1: QQQ CLEANSTACK + Bot_VIX_T1 (21d)
     # --------------------------------------------------------------------------
-    is_opex = pd.Series((days.weekday == 4) & (days.day >= 15) & (days.day <= 21), index=days)
-    post_opex = pd.Series(False, index=days)
+    q_ibs = df["Q_IBS"]
+    q_rsi2 = calc_rsi(df["Q_Close"], 2)
+    q_sma3 = df["Q_Close"].rolling(3).mean().values
+    q_sma200 = df["Q_Close"].rolling(200).mean()
+    q_vol20 = pd.Series(r_qqq, index=dates).rolling(20).std() * np.sqrt(252)
+    q_spy5 = (df["Q_Close"] / df["SPY"]).pct_change(5, fill_method=None)
+
+    is_opex = pd.Series((dates.weekday == 4) & (dates.day >= 15) & (dates.day <= 21), index=dates)
+    post_opex = pd.Series(False, index=dates)
     for k in range(1, 6):
         post_opex = post_opex | is_opex.shift(k, fill_value=False)
 
-    q_ibs    = (c["QQQ"] - l["QQQ"]) / (h["QQQ"] - l["QQQ"]).replace(0, np.nan)
-    q_rsi2   = calc_rsi(c["QQQ"], 2)
-    q_sma3   = c["QQQ"].rolling(3).mean()
-    q_sma200 = c["QQQ"].rolling(200).mean()
-    q_vol20  = rq.rolling(20).std() * np.sqrt(252)
-    q_spy5   = (c["QQQ"] / c["SPY"]).pct_change(5, fill_method=None)
-    abv_200  = (c["QQQ"] > q_sma200).fillna(False).values
-
-    sig_sh = (
-        ((q_spy5 > 0.020) & (q_rsi2 >= 90) & (q_ibs >= 0.70)) |
-        (post_opex & (q_rsi2 >= 90) & (q_ibs >= 0.80))
+    sig_q_short = (
+        ((q_spy5 > 0.020) & (q_rsi2 >= 90) & (q_ibs >= 0.70))
+        | (post_opex & (q_rsi2 >= 90) & (q_ibs >= 0.80))
     ).fillna(False).values
 
-    # Bot_VIX_T1
-    spy_rv20 = rspy.rolling(20).std() * np.sqrt(252) * 100.0
-    vix_rat  = c["^VIX"] / c["^VIX3M"]
-    vrp      = c["^VIX"] - spy_rv20
-    vix_wick = (c["^VIX"] / h["^VIX"].replace(0, np.nan) - 1.0) * 100.0
-    vix_dn   = c["^VIX"] < c["^VIX"].shift(1)
+    # Bot_VIX_T1 (Bear-Market 1x QQQ 21d Override)
+    spy_rv20 = pd.Series(r_spy, index=dates).rolling(20).std() * np.sqrt(252) * 100.0
+    vix_rat = df["VIX_Rat"]
+    vrp = df["VIX"] - spy_rv20
+    vix_wick = (df["VIX"] / df["VIX_High"].replace(0, np.nan) - 1.0) * 100.0
+    vix_dn = df["VIX"] < df["VIX"].shift(1)
 
-    arm_vix    = ((vix_rat >= 1.05) & (vrp >= 10.0)).fillna(False)
+    arm_vix = ((vix_rat >= 1.05) & (vrp >= 10.0)).fillna(False)
     arm_vix_5d = arm_vix.rolling(5).max().fillna(0).astype(bool)
-    rollover   = (vix_dn | (vix_wick <= -5.0)).fillna(False)
+    rollover = (vix_dn | (vix_wick <= -5.0)).fillna(False)
     alt_climax = ((vix_rat >= 1.10) & (vrp >= 8.0) & (vix_wick <= -8.0)).fillna(False)
-    sig_vix_t1 = ((arm_vix_5d & rollover) | alt_climax).values
+    sig_bot_vix = ((arm_vix_5d & rollover) | alt_climax).values
 
-    qv = c["QQQ"].values
-    q_s3v = q_sma3.values
-    sh_next = np.zeros(n, dtype=bool)
-    sh_hd_arr = np.zeros(n, dtype=int)
-    in_sh, hd = False, 0
-    for i in range(200, n):
-        if not in_sh:
-            if sig_sh[i]:
-                in_sh, hd = True, 0
+    q_c = df["Q_Close"].values
+    q_bull_eod = (df["Q_Close"] > q_sma200).fillna(False).values
+    q_hvol_eod = (q_vol20 > 0.25).fillna(False).values
+
+    q_short_next = np.zeros(n_b, dtype=bool)
+    q_sh_hd = np.zeros(n_b, dtype=int)
+    in_short, hold_days = False, 0
+    for i in range(200, n_b):
+        if not in_short:
+            if sig_q_short[i]:
+                in_short, hold_days = True, 0
         else:
-            hd += 1
-            if qv[i] < q_s3v[i] or hd >= 10:
-                in_sh, hd = False, 0
-        sh_next[i] = in_sh
-        sh_hd_arr[i] = hd
+            hold_days += 1
+            if q_c[i] < q_sma3[i] or hold_days >= 10:
+                in_short, hold_days = False, 0
+        q_short_next[i] = in_short
+        q_sh_hd[i] = hold_days
 
-    bot_next = np.zeros(n, dtype=bool)
-    bot_rem_arr = np.zeros(n, dtype=int)
+    q_bot_next = np.zeros(n_b, dtype=bool)
+    q_bot_rem = np.zeros(n_b, dtype=int)
     rem_b = 0
-    for i in range(200, n):
+    for i in range(200, n_b):
         if rem_b > 0:
             rem_b -= 1
-        if rem_b == 0 and (~abv_200[i]) and sig_vix_t1[i]:
+            if q_bull_eod[i]:
+                rem_b = 0
+        if rem_b == 0 and (~q_bull_eod[i]) and sig_bot_vix[i]:
             rem_b = 21
-        bot_next[i] = rem_b > 0
-        bot_rem_arr[i] = rem_b
+        q_bot_next[i] = rem_b > 0
+        q_bot_rem[i] = rem_b
 
-    raw_q_st = np.where(
-        sh_next, -1,
-        np.where(abv_200, np.where((q_vol20 > 0.25).values, 1, 2),
-                 np.where(bot_next, 1, 0))
+    # State codes: 2=QLD, 1=QQQ(VolThrottle), 3=QQQ(Bot_VIX_T1), 0=SGOV, -1=PSQ
+    q_state_eod = np.where(
+        q_short_next, -1,
+        np.where(q_bull_eod, np.where(q_hvol_eod, 1, 2),
+                 np.where(q_bot_next, 3, 0))
     )
-    q_st = np.roll(raw_q_st, 1)
-    q_st[0] = 0
-    rq_act = np.where(q_st == 2, rq2.values, np.where(q_st == 1, rq.values, np.where(q_st == -1, rps.values, 0.0)))
-    e_q = (q_st != 0).astype(float)
-    sw_q = ((np.diff(q_st, prepend=q_st[0]) != 0) & (q_st != 0)).astype(float)
+    q_state_held = np.roll(q_state_eod, 1)
+    q_state_held[0] = 0
+
+    r_q_act = np.where(
+        q_state_held == 2, r_qld,
+        np.where((q_state_held == 1) | (q_state_held == 3), r_qqq,
+                 np.where(q_state_held == -1, r_psq, 0.0))
+    )
+    e_q = (q_state_held != 0).astype(float)
+    q_int_sw = ((np.diff(q_state_held, prepend=q_state_held[0]) != 0) & (q_state_held != 0)).astype(float)
 
     # --------------------------------------------------------------------------
-    # SLEEVE 2: GLD MONTHLY BINARY 2-OF-3 + MONTHLY VOL_MULT (15% / RV20)
+    # SLEEVE 2: GOLD (Monthly Binary 2-of-3 + Monthly Vol_Mult 15%/RV20)
     # --------------------------------------------------------------------------
-    gp = c["GLD"].values
-    gs210 = c["GLD"].rolling(210).mean().values
-    gr126 = c["GLD"].pct_change(126).values
-    gr252 = c["GLD"].pct_change(252).values
-    grv20 = (rg.rolling(20).std() * np.sqrt(252) * 100.0).values
+    g_c = df["G_Close"].values
+    g_s210 = df["G_Close"].rolling(210).mean().values
+    g_r126 = df["G_Close"].pct_change(126, fill_method=None).values
+    g_r252 = df["G_Close"].pct_change(252, fill_method=None).values
+    g_rv20 = (pd.Series(r_gld, index=dates).rolling(20).std() * np.sqrt(252) * 100.0).values
 
-    e_g = np.zeros(n)
+    e_g = np.zeros(n_b)
     cur_g = 0.0
     locked_vm = 1.0
-    for i in range(252, n):
-        if days[i].month != days[i - 1].month:
-            votes = float(gr126[i - 1] > 0) + float(gp[i - 1] > gs210[i - 1]) + float(gr252[i - 1] > 0)
+    for i in range(w_warm, n_b):
+        if dates[i].month != dates[i - 1].month:
+            votes = float(g_r126[i - 1] > 0) + float(g_c[i - 1] > g_s210[i - 1]) + float(g_r252[i - 1] > 0)
             on = 1.0 if votes >= 2.0 else 0.0
-            vm = np.clip(15.0 / grv20[i - 1], 0.25, 1.00) if (grv20[i - 1] > 0 and not np.isnan(grv20[i - 1])) else 1.0
+            vm = float(np.clip(15.0 / g_rv20[i - 1], 0.25, 1.00)) if (g_rv20[i - 1] > 0 and not np.isnan(g_rv20[i - 1])) else 1.0
             cur_g = on * vm
             locked_vm = vm
         e_g[i] = cur_g
 
-    # Live next-session GLD exposure: only updates if today is last NYSE trading day of month
-    g_votes_today = int(gr126[-1] > 0) + int(gp[-1] > gs210[-1]) + int(gr252[-1] > 0)
-    g_vm_today = float(np.clip(15.0 / grv20[-1], 0.25, 1.00)) if (grv20[-1] > 0 and not np.isnan(grv20[-1])) else 1.0
-    if rem_arr[-1] == 1:
-        e_g_live = (1.0 if g_votes_today >= 2 else 0.0) * g_vm_today
-        g_vm_live = g_vm_today
+    g_votes_today = int(g_r126[-1] > 0) + int(g_c[-1] > g_s210[-1]) + int(g_r252[-1] > 0)
+    g_vm_today = float(np.clip(15.0 / g_rv20[-1], 0.25, 1.00)) if (g_rv20[-1] > 0 and not np.isnan(g_rv20[-1])) else 1.0
+    if rem_days_arr[-1] == 1:
+        live_e_g = (1.0 if g_votes_today >= 2 else 0.0) * g_vm_today
+        live_g_vm = g_vm_today
     else:
-        e_g_live = float(e_g[-1])
-        g_vm_live = float(locked_vm)
+        live_e_g = float(e_g[-1])
+        live_g_vm = float(locked_vm)
 
     # --------------------------------------------------------------------------
-    # SLEEVE 3: ZROZ FULL STACK
+    # SLEEVE 3: ZROZ FULL STACK (Monthly 10M SMA + Last 5d + Two-Way IBS/RSI2)
     # --------------------------------------------------------------------------
-    zc = c["ZROZ"].values
-    zs210 = c["ZROZ"].rolling(210).mean().values
-    zs3 = c["ZROZ"].rolling(3).mean().values
-    zi = ((c["ZROZ"] - l["ZROZ"]) / (h["ZROZ"] - l["ZROZ"]).replace(0, np.nan)).values
-    zr2 = calc_rsi(c["ZROZ"], 2).values
+    z_c = df["Z_Close"].values
+    z_s210 = df["Z_Close"].rolling(210).mean().values
+    z_s3 = df["Z_Close"].rolling(3).mean().values
+    z_ibs = df["Z_IBS"].values
+    z_rsi2 = calc_rsi(df["Z_Close"], 2).values
 
-    z_anc = np.zeros(n)
+    z_anc_held = np.zeros(n_b)
     cur_z = 0.0
-    for i in range(252, n):
-        if days[i].month != days[i - 1].month and not np.isnan(zs210[i - 1]):
-            cur_z = float(zc[i - 1] > zs210[i - 1])
-        z_anc[i] = cur_z
+    for i in range(w_warm, n_b):
+        if dates[i].month != dates[i - 1].month and not np.isnan(z_s210[i - 1]):
+            cur_z = float(z_c[i - 1] > z_s210[i - 1])
+        z_anc_held[i] = cur_z
 
-    z_st_n = np.zeros(n, dtype=bool)
-    z_dp_n = np.zeros(n, dtype=bool)
-    st_o, dp_b = False, False
-    for i in range(252, n):
-        if not np.isnan(zi[i]):
-            if zi[i] >= 0.85 and zr2[i] >= 90:
-                st_o = True
-            elif st_o and zc[i] < zs3[i]:
-                st_o = False
-            if zi[i] <= 0.15 and zr2[i] <= 10:
-                dp_b = True
-            elif dp_b and zi[i] > 0.75:
-                dp_b = False
-        z_st_n[i], z_dp_n[i] = st_o, dp_b
+    live_z_anc = float(z_c[-1] > z_s210[-1]) if rem_days_arr[-1] == 1 else float(z_anc_held[-1])
+    is_last5_hist = rem_days_arr <= 5
+    live_z_last5 = next_rem_days <= 5
 
-    z_st_h = np.roll(z_st_n, 1); z_st_h[0] = False
-    z_dp_h = np.roll(z_dp_n, 1); z_dp_h[0] = False
-    e_z = np.where(rem_arr <= 5, 1.0, z_anc)
-    e_z = np.where(z_st_h, 0.0, np.where(z_dp_h, 1.0, e_z))
+    z_step_next = np.zeros(n_b, dtype=bool)
+    z_dip_next = np.zeros(n_b, dtype=bool)
+    step_out, dip_buy = False, False
+    for i in range(w_warm, n_b):
+        if not np.isnan(z_ibs[i]):
+            if z_ibs[i] >= 0.85 and z_rsi2[i] >= 90:
+                step_out = True
+            elif step_out and z_c[i] < z_s3[i]:
+                step_out = False
+            if z_ibs[i] <= 0.15 and z_rsi2[i] <= 10:
+                dip_buy = True
+            elif dip_buy and z_ibs[i] > 0.75:
+                dip_buy = False
+        z_step_next[i] = step_out
+        z_dip_next[i] = dip_buy
 
-    # Live next-session ZROZ exposure
-    z_anc_live = float(zc[-1] > zs210[-1]) if rem_arr[-1] == 1 else float(z_anc[-1])
-    next_bday = days[-1] + NYSE_BDAY
-    rem_next = int(rem_cal.get(next_bday, 20))
-    e_z_live = 1.0 if rem_next <= 5 else z_anc_live
-    if z_st_n[-1]:
-        e_z_live = 0.0
-    elif z_dp_n[-1]:
-        e_z_live = 1.0
+    z_step_held = np.roll(z_step_next, 1); z_step_held[0] = False
+    z_dip_held = np.roll(z_dip_next, 1); z_dip_held[0] = False
+
+    e_z = np.where(is_last5_hist, 1.0, z_anc_held)
+    e_z = np.where(z_step_held, 0.0, np.where(z_dip_held, 1.0, e_z))
+
+    live_e_z = 1.0 if live_z_last5 else live_z_anc
+    if z_step_next[-1]:
+        live_e_z = 0.0
+    elif z_dip_next[-1]:
+        live_e_z = 1.0
 
     # --------------------------------------------------------------------------
-    # PORTFOLIO BACKTEST (WITH 100% IDLE-CASH RECYCLING)
+    # PORTFOLIO WEIGHTS & BACKTEST RETURNS
     # --------------------------------------------------------------------------
-    raw_W = np.column_stack([BASE_WEIGHTS[0] * e_q, BASE_WEIGHTS[1] * e_g, BASE_WEIGHTS[2] * e_z, np.full(n, BASE_WEIGHTS[3])])
-    R_mat = np.column_stack([rq_act, rg.values, rz.values, rmf.values])
-
-    W = np.zeros_like(raw_W)
-    for i in range(252, n):
-        W[i] = recycle_w(raw_W[i], caps)
+    bw = np.array(base_w, dtype=float)
+    cap_arr = np.array(caps, dtype=float)
+    W = np.zeros((n_b, 4))
+    for i in range(w_warm, n_b):
+        raw_row = np.array([bw[0] * e_q[i], bw[1] * e_g[i], bw[2] * e_z[i], bw[3] * 1.0])
+        W[i] = recycle_weights_row(raw_row, recycle_pct, cap_arr)
 
     dW = np.abs(np.diff(W, axis=0, prepend=W[0:1]))
-    cost = (dW.sum(axis=1) * 5.0 / 10000.0) + (sw_q * W[:, 0] * 10.0 / 10000.0)
-    cw = np.maximum(0.0, 1.0 - W.sum(axis=1))
-    port_ret = pd.Series((W * R_mat).sum(axis=1) + cw * rf_d - cost, index=days)
+    cost = (dW.sum(axis=1) * slip_bps / 10000.0) + (q_int_sw * W[:, 0] * 10.0 / 10000.0)
+    cash_w = np.maximum(0.0, 1.0 - W.sum(axis=1))
+    port_ret = (W[:, 0] * r_q_act) + (W[:, 1] * r_gld) + (W[:, 2] * r_zroz) + (W[:, 3] * r_mf) + (cash_w * rf_d) - cost
 
-    weights_df = pd.DataFrame(
-        np.column_stack([W, cw]),
-        index=days,
-        columns=["QQQ_Sleeve", "GLD", "ZROZ", "DBMF", "SGOV_Cash"],
-    )
+    # Live Next-Session Target Weights
+    live_q_state = int(q_state_eod[-1])
+    live_e_q = 1.0 if live_q_state != 0 else 0.0
+    live_raw = np.array([bw[0] * live_e_q, bw[1] * live_e_g, bw[2] * live_e_z, bw[3] * 1.0])
+    live_W = recycle_weights_row(live_raw, recycle_pct, cap_arr)
+    live_cash = max(0.0, 1.0 - live_W.sum())
 
-    # --------------------------------------------------------------------------
-    # LIVE NEXT-SESSION TARGETS
-    # --------------------------------------------------------------------------
-    q_live_state = int(raw_q_st[-1])
-    q_ticker_map = {2: "QLD", 1: "QQQ", 0: "SGOV", -1: "PSQ"}
-    q_live_ticker = q_ticker_map[q_live_state]
-    e_q_live = 1.0 if q_live_state != 0 else 0.0
+    ticker_weights = {
+        "QLD": 0.0, "QQQ": 0.0, "PSQ": 0.0,
+        "GLD": live_W[1], "ZROZ": live_W[2], "DBMF": live_W[3], "SGOV": live_cash,
+    }
+    if live_q_state == 2:
+        ticker_weights["QLD"] = live_W[0]
+    elif live_q_state in (1, 3):
+        ticker_weights["QQQ"] = live_W[0]
+    elif live_q_state == -1:
+        ticker_weights["PSQ"] = live_W[0]
 
-    raw_live = np.array([BASE_WEIGHTS[0] * e_q_live, BASE_WEIGHTS[1] * e_g_live, BASE_WEIGHTS[2] * e_z_live, BASE_WEIGHTS[3] * 1.0])
-    w_live = recycle_w(raw_live, caps)
-    cash_live = max(0.0, 1.0 - w_live.sum())
+    s_ret_q = (e_q * r_q_act) + ((1.0 - e_q) * rf_d) - (q_int_sw * 10.0 / 10000.0)
+    s_ret_g = (e_g * r_gld) + ((1.0 - e_g) * rf_d) - (np.abs(np.diff(e_g, prepend=e_g[0])) * slip_bps / 10000.0)
+    s_ret_z = (e_z * r_zroz) + ((1.0 - e_z) * rf_d) - (np.abs(np.diff(e_z, prepend=e_z[0])) * slip_bps / 10000.0)
+    s_ret_mf = r_mf
 
-    # Latest prices (fallback to 100.0 if SGOV missing)
-    latest_px = {
-        "QQQ":  float(c["QQQ"].iloc[-1]),
-        "QLD":  float(c["QLD"].iloc[-1]),
-        "PSQ":  float(c["PSQ"].iloc[-1]),
-        "GLD":  float(c["GLD"].iloc[-1]),
-        "ZROZ": float(c["ZROZ"].iloc[-1]),
-        "DBMF": float(c["DBMF"].dropna().iloc[-1]),
-        "SGOV": float(C["SGOV"].dropna().iloc[-1]) if "SGOV" in C and not C["SGOV"].dropna().empty else 100.0,
+    diagnostics = {
+        "as_of": dates[-1].strftime("%Y-%m-%d"),
+        "next_session": next_bday.strftime("%Y-%m-%d"),
+        "rem_today": int(rem_days_arr[-1]),
+        "rem_next": next_rem_days,
+        "ticker_weights": ticker_weights,
+        "live_q_state": live_q_state,
+        "q_px": float(q_c[-1]),
+        "q_sma200": float(q_sma200.iloc[-1]),
+        "q_bull": bool(q_bull_eod[-1]),
+        "q_vol20": float(q_vol20.iloc[-1]) * 100.0,
+        "q_rsi2": float(q_rsi2.iloc[-1]),
+        "q_ibs": float(q_ibs.iloc[-1]),
+        "q_spy5": float(q_spy5.iloc[-1] * 100.0),
+        "q_post_opex": bool(post_opex.iloc[-1]),
+        "q_short_active": bool(q_short_next[-1]),
+        "q_sh_hd": int(q_sh_hd[-1]),
+        "vix_rat": float(vix_rat.iloc[-1]),
+        "vrp": float(vrp.iloc[-1]),
+        "vix_wick": float(vix_wick.iloc[-1]),
+        "vix_arm5d": bool(arm_vix_5d.iloc[-1]),
+        "vix_roll": bool(rollover.iloc[-1]),
+        "vix_alt": bool(alt_climax.iloc[-1]),
+        "q_bot_active": bool(q_bot_next[-1]),
+        "q_bot_rem": int(q_bot_rem[-1]),
+        "g_px": float(g_c[-1]),
+        "g_sma210": float(g_s210[-1]),
+        "g_r6m": float(g_r126[-1] * 100.0),
+        "g_r12m": float(g_r252[-1] * 100.0),
+        "g_votes": g_votes_today,
+        "g_rv20": float(g_rv20[-1]),
+        "g_vm_locked": live_g_vm,
+        "g_vm_today": g_vm_today,
+        "g_exp_live": live_e_g,
+        "z_px": float(z_c[-1]),
+        "z_sma210": float(z_s210[-1]),
+        "z_sma3": float(z_s3[-1]),
+        "z_anc": float(live_z_anc),
+        "z_last5": bool(live_z_last5),
+        "z_step_out": bool(z_step_next[-1]),
+        "z_dip_buy": bool(z_dip_next[-1]),
+        "z_ibs": float(z_ibs[-1]) if not np.isnan(z_ibs[-1]) else 0.0,
+        "z_rsi2": float(z_rsi2[-1]),
     }
 
-    live = {
-        "as_of": days[-1],
-        "rem_today": int(rem_arr[-1]),
-        "rem_next": rem_next,
-        "q_state": q_live_state,
-        "q_ticker": q_live_ticker,
-        "w_sleeves": {"QQQ": float(w_live[0]), "GLD": float(w_live[1]), "ZROZ": float(w_live[2]), "DBMF": float(w_live[3]), "SGOV": float(cash_live)},
-        "prices": latest_px,
-        # Readiness / Arming Telemetry
-        "q_tel": {
-            "px": float(c["QQQ"].iloc[-1]),
-            "sma200": float(q_sma200.iloc[-1]),
-            "abv200": bool(abv_200[-1]),
-            "rv20": float(q_vol20.iloc[-1] * 100.0),
-            "rsi2": float(q_rsi2.iloc[-1]),
-            "ibs": float(q_ibs.iloc[-1]),
-            "qqq_spy5": float(q_spy5.iloc[-1] * 100.0),
-            "post_opex": bool(post_opex.iloc[-1]),
-            "in_psq": bool(sh_next[-1]),
-            "psq_hd": int(sh_hd_arr[-1]),
-            "vix": float(c["^VIX"].iloc[-1]),
-            "vix_rat": float(vix_rat.iloc[-1]),
-            "vrp": float(vrp.iloc[-1]),
-            "vix_wick": float(vix_wick.iloc[-1]),
-            "vix_arm5d": bool(arm_vix_5d.iloc[-1]),
-            "vix_roll": bool(rollover.iloc[-1]),
-            "vix_alt": bool(alt_climax.iloc[-1]),
-            "bot_active": bool(bot_next[-1]),
-            "bot_rem": int(bot_rem_arr[-1]),
-        },
-        "g_tel": {
-            "px": float(gp[-1]),
-            "sma210": float(gs210[-1]),
-            "r6m": float(gr126[-1] * 100.0),
-            "r12m": float(gr252[-1] * 100.0),
-            "votes": g_votes_today,
-            "rv20": float(grv20[-1]),
-            "vm_locked": g_vm_live,
-            "vm_today": g_vm_today,
-            "exp_live": e_g_live,
-        },
-        "z_tel": {
-            "px": float(zc[-1]),
-            "sma210": float(zs210[-1]),
-            "sma3": float(zs3[-1]),
-            "anc_live": bool(z_anc_live > 0),
-            "me5_next": bool(rem_next <= 5),
-            "ibs": float(zi[-1]),
-            "rsi2": float(zr2[-1]),
-            "step_out": bool(z_st_n[-1]),
-            "dip_buy": bool(z_dp_n[-1]),
-            "exp_live": e_z_live,
-        },
+    hist = pd.DataFrame({
+        "Port_Ret": port_ret,
+        "QQQ_Ret": r_qqq,
+        "RF_D": rf_d,
+        "Sleeve_Q": s_ret_q,
+        "Sleeve_G": s_ret_g,
+        "Sleeve_Z": s_ret_z,
+        "Sleeve_MF": s_ret_mf,
+        "Q_Close": df["Q_Close"].values,
+        "Q_SMA200": q_sma200.values,
+        "Q_State": q_state_held,
+        "G_Close": df["G_Close"].values,
+        "G_SMA210": g_s210,
+        "E_G": e_g,
+        "Z_Close": df["Z_Close"].values,
+        "Z_SMA210": z_s210,
+        "E_Z": e_z,
+        "Z_Anc": z_anc_held,
+        "Z_Last5": is_last5_hist,
+        "Z_Step": z_step_held,
+        "Z_Dip": z_dip_held,
+        "W_Q": W[:, 0],
+        "W_G": W[:, 1],
+        "W_Z": W[:, 2],
+        "W_MF": W[:, 3],
+        "W_Cash": cash_w,
+    }, index=dates).iloc[w_warm:]
+
+    if eval_start_date is not None:
+        hist = hist.loc[eval_start_date:]
+
+    return hist, diagnostics
+
+
+def calc_metrics(ret_s: pd.Series, rf_s: pd.Series):
+    eq = (1.0 + ret_s).cumprod()
+    yrs = len(eq) / 252.0
+    cagr = (eq.iloc[-1] ** (1.0 / yrs) - 1.0) * 100.0
+    vol = ret_s.std(ddof=1) * np.sqrt(252) * 100.0
+    ex = ret_s - rf_s
+    sharpe = (ex.mean() / ex.std(ddof=1)) * np.sqrt(252) if vol > 0 else 0.0
+    dd = (eq / eq.cummax() - 1.0).min() * 100.0
+    calmar = cagr / abs(dd) if dd < 0 else np.inf
+    return {"CAGR%": cagr, "Vol%": vol, "Sharpe": sharpe, "MaxDD%": dd, "Calmar": calmar}
+
+
+# ==============================================================================
+# INTERACTIVE ALTAIR SLEEVE CHART WITH ENTRANCE & EXIT MARKERS
+# ==============================================================================
+def build_sleeve_signal_chart(
+    price_df: pd.DataFrame,
+    events_df: pd.DataFrame,
+    sma_label: str,
+    color_map: dict,
+    shape_map: dict,
+    use_log: bool = True,
+):
+    y_scale = alt.Scale(type="log", zero=False) if use_log else alt.Scale(zero=False)
+    base = alt.Chart(price_df).encode(x=alt.X("Date:T", title=None))
+
+    price_line = base.mark_line(color="#E2E8F0", strokeWidth=1.6).encode(
+        y=alt.Y("Price:Q", scale=y_scale, title="Price"),
+        tooltip=[alt.Tooltip("Date:T", format="%Y-%m-%d"), alt.Tooltip("Price:Q", format=",.2f")],
+    )
+
+    sma_line = base.mark_line(color="#94A3B8", strokeDash=[4, 4], strokeWidth=1.2, opacity=0.8).encode(
+        y=alt.Y("SMA:Q", scale=y_scale),
+        tooltip=[alt.Tooltip("Date:T", format="%Y-%m-%d"), alt.Tooltip("SMA:Q", title=sma_label, format=",.2f")],
+    )
+
+    if events_df.empty:
+        return (price_line + sma_line).properties(height=340).interactive()
+
+    domain = list(color_map.keys())
+    colors = [color_map[k] for k in domain]
+    shapes = [shape_map[k] for k in domain]
+
+    markers = (
+        alt.Chart(events_df)
+        .mark_point(filled=True, size=95, opacity=0.95, stroke="#0F172A", strokeWidth=0.6)
+        .encode(
+            x="Date:T",
+            y=alt.Y("Price:Q", scale=y_scale),
+            color=alt.Color("Signal:N", scale=alt.Scale(domain=domain, range=colors), legend=alt.Legend(orient="top", title=None)),
+            shape=alt.Shape("Signal:N", scale=alt.Scale(domain=domain, range=shapes), legend=alt.Legend(orient="top", title=None)),
+            tooltip=[
+                alt.Tooltip("Date:T", format="%Y-%m-%d"),
+                alt.Tooltip("Signal:N"),
+                alt.Tooltip("Price:Q", format=",.2f"),
+            ],
+        )
+    )
+
+    return (price_line + sma_line + markers).properties(height=360).interactive()
+
+
+# ==============================================================================
+# MAIN STREAMLIT TAB RENDERER
+# ==============================================================================
+def render_portfolio_engine_tab():
+    st.header("Multi-Asset Systematic Portfolio Engine (50/15/25/10)")
+    st.caption(
+        "Production Default: 50% QQQ CleanStack (+Bot_VIX_T1 21d) | 15% GLD Monthly 2-of-3 + Vol_Mult | "
+        "25% ZROZ Full Stack | 10% DBMF — 100% Capped Cash Recycle (65/45/35/30 Caps)"
+    )
+
+    cap_presets = {
+        "65 / 45 / 35 / 30 (Default — 27-Yr Winner)": (0.65, 0.45, 0.35, 0.30),
+        "70 / 60 / 35 / 30 (Aggressive Modern)":      (0.70, 0.60, 0.35, 0.30),
+        "60 / 45 / 35 / 30 (Conservative)":           (0.60, 0.45, 0.35, 0.30),
     }
-    return port_ret, rq, rf_ser, weights_df, live
 
-# ==============================================================================
-# 4. SIDEBAR CONTROLS
-# ==============================================================================
-st.sidebar.title("⚙️ Engine Parameters")
-cap_choice = st.sidebar.selectbox("Cap Profile (Q / G / Z / MF)", list(CAP_PRESETS.keys()), index=0)
-caps = CAP_PRESETS[cap_choice]
+    with st.expander("Strategy Parameters, Account Sizing & Current Holdings", expanded=False):
+        c1, c2, c3, c4 = st.columns(4)
+        acct_size = c1.number_input("Account Size ($)", min_value=1000, value=100000, step=5000)
+        cap_choice = c2.selectbox("Cap Profile (Q / G / Z / MF)", list(cap_presets.keys()), index=0)
+        drift_band = c3.slider("No-Trade Drift Band (%)", 0.0, 10.0, 5.0, 0.5)
+        rec_pct = c4.select_slider("Idle Cash Recycle %", options=[0, 25, 50, 75, 100], value=100) / 100.0
 
-acct_equity = st.sidebar.number_input("Portfolio Equity ($)", min_value=1000.0, value=100000.0, step=5000.0, format="%.2f")
-drift_band = st.sidebar.slider("No-Trade Drift Band (%)", min_value=0.0, max_value=10.0, value=5.0, step=0.5)
+        st.markdown("**Optional: Current Share Counts (for exact E*TRADE Buy/Sell deltas & Drift Band)**")
+        h_cols = st.columns(7)
+        cur_shares = {}
+        for idx, tkr in enumerate(["QLD", "QQQ", "PSQ", "GLD", "ZROZ", "DBMF", "SGOV"]):
+            cur_shares[tkr] = h_cols[idx].number_input(f"{tkr} Sh", min_value=0.0, value=0.0, step=1.0, format="%.2f")
 
-st.sidebar.markdown("---")
-st.sidebar.subheader("Current Holdings (Optional)")
-st.sidebar.caption("Enter current share counts to calculate exact E*TRADE deltas with the drift band.")
-cur_shares = {}
-for tkr in ["QLD", "QQQ", "PSQ", "GLD", "ZROZ", "DBMF", "SGOV"]:
-    cur_shares[tkr] = st.sidebar.number_input(f"{tkr} Shares", min_value=0.0, value=0.0, step=1.0, format="%.2f")
+    df_real, df_ext, sgov_px = load_all_market_data()
+    base_w = (0.50, 0.15, 0.25, 0.10)
+    caps = cap_presets[cap_choice]
 
-# ==============================================================================
-# 5. RUN ENGINE & HEADER
-# ==============================================================================
-C, H, L = load_market_data()
-port_ret, qqq_ret, rf_ser, weights_df, live = run_engine(C, H, L, caps)
+    # Live EOD Order Ticket ALWAYS uses pure Real ETFs
+    hist_real, diag = run_portfolio_engine(df_real, base_w=base_w, caps=caps, recycle_pct=rec_pct)
 
-st.title("📈 Multi-Asset Tactical Engine — `50/15/25/10`")
-st.caption(
-    f"Data as of **{live['as_of'].strftime('%Y-%m-%d')}** | "
-    f"Caps: **{int(caps[0]*100)}/{int(caps[1]*100)}/{int(caps[2]*100)}/{int(caps[3]*100)}** | "
-    f"NYSE Trading Days Left in Month: **{live['rem_today']}** | "
-    f"Drift Band: **±{drift_band:.1f}%**"
-)
+    sub_live, sub_bt, sub_sleeves, sub_log, sub_arch = st.tabs([
+        "Live EOD Order Ticket",
+        "Backtest & Performance",
+        "Sleeve Charts & Signal Glossary",
+        "Recent Signal Log",
+        "Research Archive & Graveyard",
+    ])
 
-# Top KPI Strip
-c1, c2, c3, c4, c5 = st.columns(5)
-c1.metric("QQQ Sleeve", f"{live['q_ticker']} ({live['w_sleeves']['QQQ']*100:.1f}%)")
-c2.metric("GLD Sleeve", f"{live['w_sleeves']['GLD']*100:.1f}%", f"VolMult {live['g_tel']['vm_locked']:.2f}x")
-c3.metric("ZROZ Sleeve", f"{live['w_sleeves']['ZROZ']*100:.1f}%", "ON" if live["z_tel"]["exp_live"] > 0 else "CASH")
-c4.metric("DBMF Sleeve", f"{live['w_sleeves']['DBMF']*100:.1f}%", "Always-On")
-c5.metric("SGOV / Cash", f"{live['w_sleeves']['SGOV']*100:.1f}%")
+    # --------------------------------------------------------------------------
+    # SUB-TAB 1: LIVE EOD ORDER TICKET + ✅/⬜ READINESS & ARMING STATUS
+    # --------------------------------------------------------------------------
+    with sub_live:
+        st.subheader(f"Target Allocation for Next NYSE Session ({diag['next_session']}) — Based on Close {diag['as_of']}")
 
-# ==============================================================================
-# 6. LIVE EOD ORDER TICKET (WITH 5% NO-TRADE DRIFT BAND)
-# ==============================================================================
-st.markdown("---")
-st.subheader("🧾 Live EOD Order Ticket (Next-Session Target)")
+        tw = diag["ticker_weights"]
+        latest_px = {
+            "QLD": float(df_real["QLD"].iloc[-1]),
+            "QQQ": float(df_real["Q_Close"].iloc[-1]),
+            "PSQ": float(df_real["PSQ"].iloc[-1]),
+            "GLD": float(df_real["G_Close"].iloc[-1]),
+            "ZROZ": float(df_real["Z_Close"].iloc[-1]),
+            "DBMF": float(df_real["DBMF_Px"].dropna().iloc[-1]),
+            "SGOV": sgov_px,
+        }
 
-target_by_ticker = {"QLD": 0.0, "QQQ": 0.0, "PSQ": 0.0, "GLD": 0.0, "ZROZ": 0.0, "DBMF": 0.0, "SGOV": 0.0}
-if live["q_ticker"] == "SGOV":
-    target_by_ticker["SGOV"] += live["w_sleeves"]["QQQ"]
-else:
-    target_by_ticker[live["q_ticker"]] += live["w_sleeves"]["QQQ"]
-target_by_ticker["GLD"]  += live["w_sleeves"]["GLD"]
-target_by_ticker["ZROZ"] += live["w_sleeves"]["ZROZ"]
-target_by_ticker["DBMF"] += live["w_sleeves"]["DBMF"]
-target_by_ticker["SGOV"] += live["w_sleeves"]["SGOV"]
+        m1, m2, m3, m4, m5 = st.columns(5)
+        q_lbl = {
+            2: "2x QLD (Bull Low-Vol)",
+            1: "1x QQQ (Bull High-Vol)",
+            3: f"1x QQQ (Bot_VIX_T1: {diag['q_bot_rem']}d rem)",
+            0: "0x SGOV (Bear)",
+            -1: f"-1x PSQ (Short: {diag['q_sh_hd']}/10d)",
+        }[diag["live_q_state"]]
+        m1.metric("QQQ CleanStack", f"{(tw['QLD']+tw['QQQ']+tw['PSQ'])*100:.1f}%", q_lbl)
+        m2.metric("GLD Monthly", f"{tw['GLD']*100:.1f}%", f"VolMult {diag['g_vm_locked']:.2f}x ({diag['g_votes']}/3)")
+        z_lbl = (
+            "Step-Out (OB)" if diag["z_step_out"] else
+            ("Dip-Buy (OS)" if diag["z_dip_buy"] else
+             ("Last 5d Flow" if diag["z_last5"] else ("10M Bull" if diag["z_anc"] > 0 else "10M Cash")))
+        )
+        m3.metric("ZROZ Full Stack", f"{tw['ZROZ']*100:.1f}%", z_lbl)
+        m4.metric("DBMF Ballast", f"{tw['DBMF']*100:.1f}%", "Always-On")
+        m5.metric("SGOV Cash Buffer", f"{tw['SGOV']*100:.1f}%", f"${acct_size * tw['SGOV']:,.0f}")
 
-cur_total_val = sum(cur_shares[t] * live["prices"][t] for t in target_by_ticker)
-has_holdings = cur_total_val > 0
-ref_equity = cur_total_val if has_holdings else acct_equity
+        cur_total_val = sum(cur_shares[t] * latest_px[t] for t in latest_px)
+        has_holdings = cur_total_val > 0
+        ref_equity = cur_total_val if has_holdings else acct_size
 
-ticket_rows = []
-for tkr in ["QLD", "QQQ", "PSQ", "GLD", "ZROZ", "DBMF", "SGOV"]:
-    px = live["prices"][tkr]
-    tgt_w = target_by_ticker[tkr] * 100.0
-    cur_val = cur_shares[tkr] * px
-    cur_w = (cur_val / ref_equity * 100.0) if has_holdings else 0.0
-    if tgt_w == 0.0 and cur_w == 0.0:
-        continue
+        ticket_rows = []
+        for tkr in ["QLD", "QQQ", "PSQ", "GLD", "ZROZ", "DBMF", "SGOV"]:
+            px = latest_px[tkr]
+            tgt_w = tw[tkr] * 100.0
+            cur_val = cur_shares[tkr] * px
+            cur_w = (cur_val / ref_equity * 100.0) if has_holdings else 0.0
+            diff_w = tgt_w - cur_w
+            tgt_val = (tgt_w / 100.0) * ref_equity
+            tgt_sh = tgt_val / px
+            delta_sh = tgt_sh - cur_shares[tkr]
 
-    diff_w = tgt_w - cur_w
-    tgt_val = (tgt_w / 100.0) * ref_equity
-    tgt_sh = tgt_val / px
-    delta_sh = tgt_sh - cur_shares[tkr]
+            state_flip = (cur_w == 0.0 and tgt_w > 0.0) or (cur_w > 0.0 and tgt_w == 0.0)
+            if not has_holdings:
+                action = f"TARGET {tgt_sh:.1f} sh" if tgt_w > 0 else "—"
+            elif state_flip or abs(diff_w) >= drift_band:
+                action = f"🟢 BUY {delta_sh:+.1f} sh" if delta_sh > 0 else f"🔴 SELL {delta_sh:+.1f} sh"
+            else:
+                action = f"⚪ HOLD (Drift {diff_w:+.1f}% < {drift_band:.1f}%)"
 
-    # Drift-Band Logic: Always execute full entry/exit (0% <-> >0%); otherwise require |drift| >= drift_band
-    state_flip = (cur_w == 0.0 and tgt_w > 0.0) or (cur_w > 0.0 and tgt_w == 0.0)
-    if not has_holdings:
-        action = f"TARGET {tgt_sh:.1f} sh"
-    elif state_flip or abs(diff_w) >= drift_band:
-        action = f"🟢 BUY {delta_sh:+.1f} sh" if delta_sh > 0 else f"🔴 SELL {delta_sh:+.1f} sh"
-    else:
-        action = f"⚪ HOLD (Drift {diff_w:+.1f}% < {drift_band:.1f}%)"
+            ticket_rows.append({
+                "Ticker": tkr,
+                "Last Close": f"${px:,.2f}",
+                "Current Wt%": f"{cur_w:.1f}%" if has_holdings else "—",
+                "Target Wt%": f"{tgt_w:.1f}%",
+                "Drift%": f"{diff_w:+.1f}%" if has_holdings else "—",
+                "Target Dollars": f"${tgt_val:,.0f}",
+                "Est. Shares": round(tgt_sh, 2) if tgt_w > 0 else 0,
+                "Action (EOD)": action,
+            })
 
-    ticket_rows.append({
-        "Ticker": tkr,
-        "Last Px": f"${px:,.2f}",
-        "Current Wt%": f"{cur_w:.1f}%" if has_holdings else "—",
-        "Target Wt%": f"{tgt_w:.1f}%",
-        "Drift%": f"{diff_w:+.1f}%" if has_holdings else "—",
-        "Target $": f"${tgt_val:,.0f}",
-        "Target Sh": round(tgt_sh, 2),
-        "Action (EOD)": action,
-    })
+        st.dataframe(pd.DataFrame(ticket_rows), use_container_width=True, hide_index=True)
 
-st.dataframe(pd.DataFrame(ticket_rows), use_container_width=True, hide_index=True)
+        st.markdown("#### 🧭 Live Readiness & Arming Status")
+        d1, d2, d3 = st.columns(3)
+        with d1:
+            st.markdown("**1. QQQ CleanStack + `Bot_VIX_T1`**")
+            st.markdown(
+                f"- {chk(diag['q_bull'])} Bull Regime: `QQQ > 200D` (${diag['q_px']:.2f} vs ${diag['q_sma200']:.2f})\n"
+                f"- {chk(diag['q_vol20'] <= 25.0)} Calm Vol (`2x QLD`): `RV20 ≤ 25%` ({diag['q_vol20']:.1f}%)\n"
+                f"- {chk(diag['q_short_active'])} `PSQ` Short Active (Hold: {diag['q_sh_hd']}/10d)\n"
+                f"  - {chk(diag['q_rsi2'] >= 90)} `RSI(2) ≥ 90` ({diag['q_rsi2']:.1f}) | {chk(diag['q_ibs'] >= 0.70)} `IBS ≥ 0.70` ({diag['q_ibs']:.2f})\n"
+                f"  - {chk(diag['q_spy5'] > 2.0)} `QQQ/SPY 5d > 2%` ({diag['q_spy5']:+.2f}%) | {chk(diag['q_post_opex'])} Post-OpEx\n"
+                f"- {chk(diag['q_bot_active'])} **`Bot_VIX_T1` Override (`1x QQQ`, 21d)** ({diag['q_bot_rem']}d rem)\n"
+                f"  - {chk(diag['vix_arm5d'])} Armed (5d): `VIX/VIX3M ≥ 1.05` ({diag['vix_rat']:.2f}) & `VRP ≥ 10` ({diag['vrp']:+.1f})\n"
+                f"  - {chk(diag['vix_roll'])} Rollover: VIX Down or Wick ≤ -5% ({diag['vix_wick']:.1f}%)\n"
+                f"  - {chk(diag['vix_alt'])} Alt Climax: `Ratio ≥ 1.10 & VRP ≥ 8 & Wick ≤ -8%`"
+            )
+        with d2:
+            st.markdown("**2. GLD Monthly (`Binary 2-of-3` + `Vol_Mult`)**")
+            st.markdown(
+                f"- {chk(diag['rem_today'] == 1)} **Month-End Rebalance Day** ({diag['rem_today']} NYSE day(s) left)\n"
+                f"- {chk(diag['g_votes'] >= 2)} **Binary 2-of-3 Votes:** `{diag['g_votes']} / 3`\n"
+                f"  - {chk(diag['g_r6m'] > 0)} `6M Return > 0%` ({diag['g_r6m']:+.1f}%)\n"
+                f"  - {chk(diag['g_px'] > diag['g_sma210'])} `GLD > 210D SMA` (${diag['g_px']:.2f} vs ${diag['g_sma210']:.2f})\n"
+                f"  - {chk(diag['g_r12m'] > 0)} `12M Return > 0%` ({diag['g_r12m']:+.1f}%)\n"
+                f"- **Vol-Target Sizing (`15% / RV20`):**\n"
+                f"  - Locked Month Multiplier: **`{diag['g_vm_locked']:.2f}x`**\n"
+                f"  - Live Spot `RV20`: `{diag['g_rv20']:.1f}%` (Preview: `{diag['g_vm_today']:.2f}x`)"
+            )
+        with d3:
+            st.markdown("**3. ZROZ Full Stack + DBMF**")
+            st.markdown(
+                f"- {chk(diag['z_anc'] > 0)} Monthly `210D` Anchor (${diag['z_px']:.2f} vs ${diag['z_sma210']:.2f})\n"
+                f"- {chk(diag['z_last5'])} Last 5 NYSE Trading Days (Next rem: `{diag['rem_next']}d`)\n"
+                f"- {chk(diag['z_step_out'])} **OB Step-Out (`0%`)** (Exit `< 3D SMA` ${diag['z_sma3']:.2f})\n"
+                f"  - {chk(diag['z_ibs'] >= 0.85)} `IBS ≥ 0.85` ({diag['z_ibs']:.2f}) & {chk(diag['z_rsi2'] >= 90)} `RSI(2) ≥ 90` ({diag['z_rsi2']:.1f})\n"
+                f"- {chk(diag['z_dip_buy'])} **OS Dip-Buy (`100%`)** (Exit `IBS > 0.75`)\n"
+                f"  - {chk(diag['z_ibs'] <= 0.15)} `IBS ≤ 0.15` ({diag['z_ibs']:.2f}) & {chk(diag['z_rsi2'] <= 10)} `RSI(2) ≤ 10` ({diag['z_rsi2']:.1f})\n"
+                f"- ✅ **DBMF Ballast:** Always-On (`10%` base → `{tw['DBMF']*100:.1f}%` recycled)"
+            )
 
-# ==============================================================================
-# 7. LIVE READINESS & ARMING STATUS PANEL (✅ / ⬜)
-# ==============================================================================
-st.markdown("---")
-st.subheader("🧭 Live Readiness & Arming Status")
+    # --------------------------------------------------------------------------
+    # SUB-TAB 2: BACKTEST & PERFORMANCE (REAL ETFs vs EXTENDED 2000–PRESENT)
+    # --------------------------------------------------------------------------
+    with sub_bt:
+        era = st.radio(
+            "Backtest Era",
+            ["Real ETFs (2010–Present)", "Extended Proxy (2000–Present — Incl. Dot-Com & GFC)"],
+            horizontal=True,
+        )
 
-col_q, col_g, col_z = st.columns(3)
+        if era.startswith("Real"):
+            hist = hist_real
+            era_lbl = "2010+"
+        else:
+            hist, _ = run_portfolio_engine(
+                df_ext, base_w=base_w, caps=caps, recycle_pct=rec_pct, eval_start_date="2000-01-01"
+            )
+            era_lbl = "2000+"
+            st.caption(
+                "Stitches ^NDX/QQQ (synth 2x/-1x pre-2006), xauusd/GC=F/GLD, 1.75x VUSTX -> 1.55x TLT -> ZROZ, "
+                "T-Bills -> AQMIX -> DBMF, and VIX/VIX_63DMA -> VIX/VIX3M (Jul 2006+)."
+            )
 
-with col_q:
-    qt = live["q_tel"]
-    st.markdown("**1. QQQ CleanStack + `Bot_VIX_T1`**")
-    st.markdown(
-        f"- {chk(qt['abv200'])} Bull Regime: `QQQ > 200D` (${qt['px']:.2f} vs ${qt['sma200']:.2f})\n"
-        f"- {chk(qt['rv20'] <= 25.0)} Calm Vol (`2x QLD`): `RV20 ≤ 25%` ({qt['rv20']:.1f}%)\n"
-        f"- {chk(qt['in_psq'])} `PSQ` Exhaustion Active (Hold: {qt['psq_hd']}/10d)\n"
-        f"  - {chk(qt['rsi2'] >= 90)} `RSI(2) ≥ 90` ({qt['rsi2']:.1f}) | {chk(qt['ibs'] >= 0.70)} `IBS ≥ 0.70` ({qt['ibs']:.2f})\n"
-        f"  - {chk(qt['qqq_spy5'] > 2.0)} `QQQ/SPY 5d > 2%` ({qt['qqq_spy5']:+.2f}%) | {chk(qt['post_opex'])} Post-OpEx\n"
-        f"- {chk(qt['bot_active'])} **`Bot_VIX_T1` Override (`1x QQQ`)** ({qt['bot_rem']}/21d rem)\n"
-        f"  - {chk(qt['vix_arm5d'])} Armed (5d): `VIX/VIX3M ≥ 1.05` ({qt['vix_rat']:.2f}) & `VRP ≥ 10` ({qt['vrp']:+.1f})\n"
-        f"  - {chk(qt['vix_roll'])} Rollover: VIX Down or Wick ≤ -5% ({qt['vix_wick']:.1f}%)\n"
-        f"  - {chk(qt['vix_alt'])} Alt Climax: `Ratio ≥ 1.10 & VRP ≥ 8 & Wick ≤ -8%`"
-    )
+        full_m = calc_metrics(hist["Port_Ret"], hist["RF_D"])
+        qqq_m = calc_metrics(hist["QQQ_Ret"], hist["RF_D"])
+        mod = hist.loc["2020-01-01":]
+        mod_m = calc_metrics(mod["Port_Ret"], mod["RF_D"])
 
-with col_g:
-    gt = live["g_tel"]
-    st.markdown("**2. GLD Monthly (`Binary 2-of-3` + `Vol_Mult`)**")
-    st.markdown(
-        f"- {chk(live['rem_today'] == 1)} **Month-End Rebalance Day** ({live['rem_today']} trading day(s) left)\n"
-        f"- {chk(gt['votes'] >= 2)} **Binary 2-of-3 Votes:** `{gt['votes']} / 3`\n"
-        f"  - {chk(gt['r6m'] > 0)} `6M Return > 0%` ({gt['r6m']:+.1f}%)\n"
-        f"  - {chk(gt['px'] > gt['sma210'])} `GLD > 210D SMA` (${gt['px']:.2f} vs ${gt['sma210']:.2f})\n"
-        f"  - {chk(gt['r12m'] > 0)} `12M Return > 0%` ({gt['r12m']:+.1f}%)\n"
-        f"- **Vol-Target Sizing (`15% / RV20`):**\n"
-        f"  - Locked Month Multiplier: **`{gt['vm_locked']:.2f}x`**\n"
-        f"  - Live Spot `RV20`: `{gt['rv20']:.1f}%` (Preview: `{gt['vm_today']:.2f}x`)"
-    )
+        k1, k2, k3, k4, k5 = st.columns(5)
+        k1.metric(f"Full CAGR ({era_lbl})", f"{full_m['CAGR%']:.2f}%", f"vs QQQ {qqq_m['CAGR%']:.2f}%")
+        k2.metric("Sharpe Ratio", f"{full_m['Sharpe']:.2f}", f"Mod (2020+): {mod_m['Sharpe']:.2f}")
+        k3.metric("Max Drawdown", f"{full_m['MaxDD%']:.1f}%", f"vs QQQ {qqq_m['MaxDD%']:.1f}%")
+        k4.metric("Calmar Ratio", f"{full_m['Calmar']:.2f}", f"Vol: {full_m['Vol%']:.1f}%")
+        k5.metric("Avg Cash (SGOV)", f"{hist['W_Cash'].mean()*100:.1f}%", f"Mod CAGR: {mod_m['CAGR%']:.2f}%")
 
-with col_z:
-    zt = live["z_tel"]
-    st.markdown("**3. ZROZ Full Stack + DBMF**")
-    st.markdown(
-        f"- {chk(zt['anc_live'])} Monthly `210D` Anchor (${zt['px']:.2f} vs ${zt['sma210']:.2f})\n"
-        f"- {chk(zt['me5_next'])} Month-End 5D Window (Next session rem: `{live['rem_next']}d`)\n"
-        f"- {chk(zt['step_out'])} **Step-Out (`0%`) Active** (Exit `< 3D SMA` ${zt['sma3']:.2f})\n"
-        f"  - {chk(zt['ibs'] >= 0.85)} `IBS ≥ 0.85` ({zt['ibs']:.2f}) & {chk(zt['rsi2'] >= 90)} `RSI(2) ≥ 90` ({zt['rsi2']:.1f})\n"
-        f"- {chk(zt['dip_buy'])} **Dip-Buy (`100%`) Active** (Exit `IBS > 0.75`)\n"
-        f"  - {chk(zt['ibs'] <= 0.15)} `IBS ≤ 0.15` ({zt['ibs']:.2f}) & {chk(zt['rsi2'] <= 10)} `RSI(2) ≤ 10` ({zt['rsi2']:.1f})\n"
-        f"- ✅ **DBMF Ballast:** Always-On (`10%` base → `{live['w_sleeves']['DBMF']*100:.1f}%` recycled)"
-    )
+        eq_df = pd.DataFrame({
+            "Portfolio Engine": (1.0 + hist["Port_Ret"]).cumprod() * 10000,
+            "QQQ Buy & Hold": (1.0 + hist["QQQ_Ret"]).cumprod() * 10000,
+        })
+        st.markdown(f"#### Growth of $10,000 ({era})")
+        st.line_chart(eq_df)
 
-# ==============================================================================
-# 8. PERFORMANCE AUDIT & EQUITY / DRAWDOWN / WEIGHTS CHART (2020–PRESENT)
-# ==============================================================================
-st.markdown("---")
-st.subheader("📊 Historical Backtest (2020–Present, Net of Friction)")
+        dd_df = pd.DataFrame({
+            "Portfolio DD %": (eq_df["Portfolio Engine"] / eq_df["Portfolio Engine"].cummax() - 1.0) * 100,
+            "QQQ B&H DD %": (eq_df["QQQ Buy & Hold"] / eq_df["QQQ Buy & Hold"].cummax() - 1.0) * 100,
+        })
+        st.markdown("#### Drawdown Comparison (%)")
+        st.area_chart(dd_df)
 
-eval_start = "2020-01-01"
-p_sub = port_ret.loc[eval_start:]
-q_sub = qqq_ret.loc[eval_start:]
-rf_sub = rf_ser.loc[eval_start:]
-w_sub = weights_df.loc[eval_start:]
+        st.markdown(f"#### Engine Correlation Matrix ({era_lbl})")
+        corr = hist[["Sleeve_Q", "Sleeve_G", "Sleeve_Z", "Sleeve_MF"]].corr().round(2)
+        corr.columns = ["QQQ CleanStack", "GLD Monthly", "ZROZ Full Stack", "DBMF Ballast"]
+        corr.index = corr.columns
+        st.dataframe(corr, use_container_width=True)
 
-m_port = calc_perf_metrics(p_sub, rf_sub)
-m_qqq  = calc_perf_metrics(q_sub, rf_sub)
-perf_df = pd.DataFrame([
-    {"Strategy": f"Engine ({int(caps[0]*100)}/{int(caps[1]*100)}/{int(caps[2]*100)}/{int(caps[3]*100)})", **m_port},
-    {"Strategy": "QQQ Buy & Hold", **m_qqq},
-])
-st.dataframe(perf_df, use_container_width=True, hide_index=True)
+    # --------------------------------------------------------------------------
+    # SUB-TAB 3: SLEEVE CHARTS (ENTRANCES & EXITS) + SIGNAL GLOSSARY
+    # --------------------------------------------------------------------------
+    with sub_sleeves:
+        sc1, sc2 = st.columns([3, 1])
+        zoom = sc1.radio(
+            "Chart Window (scroll/drag on any chart to zoom further)",
+            ["Last 2 Years", "2020–Present", "Real ETFs (2010–Present)", "Extended Proxy (2000–Present)"],
+            index=1,
+            horizontal=True,
+        )
+        use_log = sc2.checkbox("Log Price Scale", value=True)
 
-eq_p = (1.0 + p_sub).cumprod()
-eq_q = (1.0 + q_sub).cumprod()
-dd_p = (eq_p / eq_p.cummax() - 1.0) * 100.0
-dd_q = (eq_q / eq_q.cummax() - 1.0) * 100.0
+        if zoom == "Extended Proxy (2000–Present)":
+            h_vis, _ = run_portfolio_engine(
+                df_ext, base_w=base_w, caps=caps, recycle_pct=rec_pct, eval_start_date="2000-01-01"
+            )
+        elif zoom == "Real ETFs (2010–Present)":
+            h_vis = hist_real
+        elif zoom == "2020–Present":
+            h_vis = hist_real.loc["2020-01-01":]
+        else:
+            h_vis = hist_real.iloc[-504:]
 
-fig = make_subplots(
-    rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.05,
-    row_heights=[0.48, 0.24, 0.28],
-    subplot_titles=("Growth of $1 (Log Scale)", "Drawdown (%)", "Daily Recycled Portfolio Weights (%)"),
-)
+        # --- CHART 1: QQQ CLEANSTACK + Bot_VIX_T1 ---
+        qm = calc_metrics(h_vis["Sleeve_Q"], h_vis["RF_D"])
+        st.markdown(f"### 1. Equities — QQQ CleanStack + Bot_VIX_T1 (`{qm['CAGR%']:.1f}%` CAGR | `{qm['Sharpe']:.2f}` Sharpe | `{qm['MaxDD%']:.1f}%` MaxDD)")
+        q_prev = h_vis["Q_State"].shift(1)
+        q_chg = h_vis[h_vis["Q_State"] != q_prev].iloc[1:]
+        q_ev = pd.DataFrame({
+            "Date": q_chg.index,
+            "Price": q_chg["Q_Close"].values,
+            "Signal": q_chg["Q_State"].map({
+                2: "Enter 2x QLD",
+                1: "Enter 1x QQQ (Vol Throttle)",
+                3: "Bot_VIX_T1 (1x QQQ 21d)",
+                0: "Exit to Cash (SGOV)",
+                -1: "Enter -1x PSQ (Short)",
+            }).values,
+        })
+        q_px_df = pd.DataFrame({"Date": h_vis.index, "Price": h_vis["Q_Close"].values, "SMA": h_vis["Q_SMA200"].values})
+        st.altair_chart(
+            build_sleeve_signal_chart(
+                q_px_df, q_ev, sma_label="200D SMA",
+                color_map={
+                    "Enter 2x QLD": "#22C55E",
+                    "Enter 1x QQQ (Vol Throttle)": "#38BDF8",
+                    "Bot_VIX_T1 (1x QQQ 21d)": "#A855F7",
+                    "Exit to Cash (SGOV)": "#F59E0B",
+                    "Enter -1x PSQ (Short)": "#EF4444",
+                },
+                shape_map={
+                    "Enter 2x QLD": "triangle-up",
+                    "Enter 1x QQQ (Vol Throttle)": "triangle-up",
+                    "Bot_VIX_T1 (1x QQQ 21d)": "diamond",
+                    "Exit to Cash (SGOV)": "circle",
+                    "Enter -1x PSQ (Short)": "triangle-down",
+                },
+                use_log=use_log,
+            ),
+            use_container_width=True,
+        )
 
-fig.add_trace(go.Scatter(x=eq_p.index, y=eq_p, name="Engine", line=dict(color="#00cc96", width=2)), row=1, col=1)
-fig.add_trace(go.Scatter(x=eq_q.index, y=eq_q, name="QQQ B&H", line=dict(color="#888888", width=1.4, dash="dot")), row=1, col=1)
+        # --- CHART 2: GLD MONTHLY BINARY 2-OF-3 + VOL_MULT ---
+        gm = calc_metrics(h_vis["Sleeve_G"], h_vis["RF_D"])
+        st.markdown(f"### 2. Gold — GLD Monthly 2-of-3 + Vol_Mult (`{gm['CAGR%']:.1f}%` CAGR | `{gm['Sharpe']:.2f}` Sharpe | `{gm['MaxDD%']:.1f}%` MaxDD)")
+        g_prev_e = h_vis["E_G"].shift(1)
+        g_events = []
+        for dt, row in h_vis.iloc[1:].iterrows():
+            pe = g_prev_e.loc[dt]
+            if row["E_G"] > 1e-6 and pe <= 1e-6:
+                g_events.append({"Date": dt, "Price": row["G_Close"], "Signal": "Enter Gold Trend (2-of-3)"})
+            elif row["E_G"] <= 1e-6 and pe > 1e-6:
+                g_events.append({"Date": dt, "Price": row["G_Close"], "Signal": "Exit to Cash (SGOV)"})
+            elif abs(row["E_G"] - pe) > 0.05:
+                lbl = "Vol_Mult Scale Up" if row["E_G"] > pe else "Vol_Mult Scale Down"
+                g_events.append({"Date": dt, "Price": row["G_Close"], "Signal": lbl})
+        g_ev = pd.DataFrame(g_events) if g_events else pd.DataFrame(columns=["Date", "Price", "Signal"])
+        g_px_df = pd.DataFrame({"Date": h_vis.index, "Price": h_vis["G_Close"].values, "SMA": h_vis["G_SMA210"].values})
+        st.altair_chart(
+            build_sleeve_signal_chart(
+                g_px_df, g_ev, sma_label="210D SMA",
+                color_map={
+                    "Enter Gold Trend (2-of-3)": "#22C55E",
+                    "Vol_Mult Scale Up": "#38BDF8",
+                    "Vol_Mult Scale Down": "#F59E0B",
+                    "Exit to Cash (SGOV)": "#EF4444",
+                },
+                shape_map={
+                    "Enter Gold Trend (2-of-3)": "triangle-up",
+                    "Vol_Mult Scale Up": "diamond",
+                    "Vol_Mult Scale Down": "triangle-down",
+                    "Exit to Cash (SGOV)": "circle",
+                },
+                use_log=use_log,
+            ),
+            use_container_width=True,
+        )
 
-fig.add_trace(go.Scatter(x=dd_p.index, y=dd_p, name="Engine DD", line=dict(color="#00cc96", width=1.5), showlegend=False), row=2, col=1)
-fig.add_trace(go.Scatter(x=dd_q.index, y=dd_q, name="QQQ DD", line=dict(color="#888888", width=1.2, dash="dot"), showlegend=False), row=2, col=1)
+        # --- CHART 3: ZROZ FULL STACK ---
+        zm = calc_metrics(h_vis["Sleeve_Z"], h_vis["RF_D"])
+        st.markdown(f"### 3. Bonds — ZROZ Full Stack (`{zm['CAGR%']:.1f}%` CAGR | `{zm['Sharpe']:.2f}` Sharpe | `{zm['MaxDD%']:.1f}%` MaxDD)")
+        z_prev_e = h_vis["E_Z"].shift(1)
+        z_events = []
+        for dt, row in h_vis.iloc[1:].iterrows():
+            pe = z_prev_e.loc[dt]
+            if row["E_Z"] > pe + 1e-6:
+                if row["Z_Dip"]:
+                    lbl = "OS Dip-Buy (IBS/RSI2)"
+                elif row["Z_Last5"] and row["Z_Anc"] == 0:
+                    lbl = "Last 5d Flow Entry"
+                else:
+                    lbl = "Enter 10M Trend"
+                z_events.append({"Date": dt, "Price": row["Z_Close"], "Signal": lbl})
+            elif row["E_Z"] < pe - 1e-6:
+                lbl = "OB Step-Out (IBS/RSI2)" if row["Z_Step"] else "Exit to Cash (SGOV)"
+                z_events.append({"Date": dt, "Price": row["Z_Close"], "Signal": lbl})
+        z_ev = pd.DataFrame(z_events) if z_events else pd.DataFrame(columns=["Date", "Price", "Signal"])
+        z_px_df = pd.DataFrame({"Date": h_vis.index, "Price": h_vis["Z_Close"].values, "SMA": h_vis["Z_SMA210"].values})
+        st.altair_chart(
+            build_sleeve_signal_chart(
+                z_px_df, z_ev, sma_label="210D SMA",
+                color_map={
+                    "Enter 10M Trend": "#22C55E",
+                    "Last 5d Flow Entry": "#38BDF8",
+                    "OS Dip-Buy (IBS/RSI2)": "#A855F7",
+                    "OB Step-Out (IBS/RSI2)": "#F59E0B",
+                    "Exit to Cash (SGOV)": "#EF4444",
+                },
+                shape_map={
+                    "Enter 10M Trend": "triangle-up",
+                    "Last 5d Flow Entry": "diamond",
+                    "OS Dip-Buy (IBS/RSI2)": "triangle-up",
+                    "OB Step-Out (IBS/RSI2)": "triangle-down",
+                    "Exit to Cash (SGOV)": "circle",
+                },
+                use_log=use_log,
+            ),
+            use_container_width=True,
+        )
 
-palette = {"QQQ_Sleeve": "#636efa", "GLD": "#fecb52", "ZROZ": "#ef553b", "DBMF": "#ab63fa", "SGOV_Cash": "#7f7f7f"}
-for col in ["QQQ_Sleeve", "GLD", "ZROZ", "DBMF", "SGOV_Cash"]:
-    fig.add_trace(
-        go.Scatter(
-            x=w_sub.index, y=w_sub[col] * 100.0, name=col, stackgroup="one",
-            mode="none", fillcolor=palette[col],
-        ),
-        row=3, col=1,
-    )
+        # --- SIGNAL GLOSSARY ---
+        st.divider()
+        st.markdown("## Signal & Trigger Glossary")
+        st.markdown("""
+#### Sleeve 1: Equities — QQQ CleanStack + `Bot_VIX_T1` (`50%` Base | `65%` Cap)
+- **Enter 2x QLD (Green ▲):** `QQQ Close > 200D SMA` **AND** `QQQ 20D Realized Vol <= 25%` (calm bull market).
+- **Enter 1x QQQ — Vol Throttle (Blue ▲):** `QQQ Close > 200D SMA` **AND** `QQQ 20D Realized Vol > 25%`.
+- **Exit to Cash — SGOV (Orange ●):** `QQQ Close <= 200D SMA` (bear regime protection).
+- **`Bot_VIX_T1` Override (Purple ◆):** When `QQQ <= 200D SMA` (in cash), deploys **`1x QQQ` for 21 trading days** (or until `200D SMA` is reclaimed) if `(VIX/VIX3M >= 1.05 & VRP >= 10)` was armed within 5d and VIX rolls over (`VIX down` or `wick <= -5%`), **OR** on Alt Climax (`VIX/VIX3M >= 1.10 & VRP >= 8 & wick <= -8%`).
+- **Enter -1x PSQ — Tactical Short (Red ▼):** Overrides into `-1x PSQ` when `(QQQ/SPY 5d > +2.0% & RSI(2) >= 90 & IBS >= 0.70)` **OR** `(Post-OPEX 1–5d & RSI(2) >= 90 & IBS >= 0.80)`. Exits when `QQQ < 3D SMA` or `10d` max hold.
 
-fig.update_yaxes(type="log", row=1, col=1)
-fig.update_yaxes(range=[0, 100], row=3, col=1)
-fig.update_layout(height=780, template="plotly_dark", hovermode="x unified", margin=dict(l=40, r=20, t=40, b=20))
-st.plotly_chart(fig, use_container_width=True)
+#### Sleeve 2: Gold — Monthly `Binary 2-of-3` + `Vol_Mult` (`15%` Base | `45%` Cap)
+- **Evaluated Once Per Month (Final NYSE Trading Day):** `ON (1.0)` if at least 2 of 3 rules are positive (`GLD 126d > 0`, `GLD > 210D SMA`, `GLD 252d > 0`), else `OFF (0.0)`.
+- **Monthly `Vol_Mult`:** Multiplies the active weight by `clip(15% / GLD_RV20, 0.25, 1.00)` locked for the entire month—zero daily maintenance.
+
+#### Sleeve 3: Bonds — ZROZ Full Stack (`25%` Base | `35%` Cap)
+- **10M Trend + Last 5d Flow:** Monthly `ZROZ > 210D SMA` anchor, plus `100%` during the final 5 NYSE trading days of every month.
+- **Two-Way `IBS/RSI(2)`:** OS Dip-Buy (`IBS <= 0.15 & RSI(2) <= 10`, exit `IBS > 0.75`) and OB Step-Out (`IBS >= 0.85 & RSI(2) >= 90`, exit `< 3D SMA`).
+
+#### Sleeve 4: Managed Futures — `DBMF` Ballast (`10%` Base | `30%` Cap)
+- **Always-On Crisis & Rate-Shock Release Valve:** Permanently active at `10%` base weight, scaling up to `30%` via idle-cash recycling when Equities/Gold/Bonds step into cash.
+
+#### Portfolio-Level Sizing & Execution
+- **100% Capped Idle-Cash Recycling (`65/45/35/30`):** Idle cash is redeployed pro-rata into active sleeves up to each sleeve's individual cap.
+- **5% No-Trade Drift Band:** Full entries/exits (`0% <-> active`) always execute immediately; minor weight wiggles on active positions hold until drift exceeds `±5%`.
+""")
+
+    # --------------------------------------------------------------------------
+    # SUB-TAB 4: RECENT SIGNAL LOG
+    # --------------------------------------------------------------------------
+    with sub_log:
+        st.markdown("#### Last 25 Trading Days — Realized Sleeve Weights & Cash Buffer")
+        recent = hist_real[["Q_State", "W_Q", "W_G", "W_Z", "W_MF", "W_Cash", "Port_Ret"]].tail(25).iloc[::-1].copy()
+        recent["Q_State"] = recent["Q_State"].map({
+            2: "QLD (2x)", 1: "QQQ (1x)", 3: "QQQ (BotVIX)", 0: "SGOV (0x)", -1: "PSQ (-1x)"
+        })
+        for col in ["W_Q", "W_G", "W_Z", "W_MF", "W_Cash"]:
+            recent[col] = (recent[col] * 100).map("{:.1f}%".format)
+        recent["Port_Ret"] = (recent["Port_Ret"] * 100).map("{:+.2f}%".format)
+        recent.index = recent.index.strftime("%Y-%m-%d")
+        st.dataframe(recent, use_container_width=True)
+
+    # --------------------------------------------------------------------------
+    # SUB-TAB 5: BUILT-IN RESEARCH ARCHIVE & GRAVEYARD
+    # --------------------------------------------------------------------------
+    with sub_arch:
+        st.markdown("""
+### Production Design Decisions (v2 Finalized Engine)
+- **Why `50/15/25/10` @ `65/45/35/30` Caps + `Bot_VIX_T1` (21d):**
+  - **27-Year (2000–Present):** `20.06%` CAGR | `0.98` Sharpe | `-25.8%` MaxDD | `0.78` Calmar (flipped 2007–2009 GFC from `-4.79%` to `+4.36%` CAGR and cut GFC MaxDD from `-22.6%` to `-16.0%`).
+  - **Modern Era (2020–Present):** `32.72%` CAGR | `1.33` Sharpe | `-20.6%` MaxDD | `1.59` Calmar.
+- **Why `ZROZ` Cap Was Tightened From `60%` to `35%`:** 4D plateau optimization showed cutting `ZROZ` from `60%` to `35%` was a pure free lunch across every `QQQ` cap level, removing oversized 27-year duration concentration.
+- **Why `21d` Fixed Hold for `Bot_VIX_T1`:** Sits dead-center in a flat `18d–24d` plateau (`-25.8%` 27-yr MaxDD). Pushing to `30d+` hits a falling-knife cliff (`-32.1%` MaxDD); every rule-based exit (`RSI2>=95`, `50D_SMA`, `10D_Trail`, `-8%_Stop`) underperformed.
+- **Why Monthly `Binary 2-of-3 + Vol_Mult` Replaced `Blend+Armed` on Gold:** Recovered all CAGR from adding `DBMF` while eliminating daily `^GVZ` checks.
+
+### Graveyard (Tested & Failed — Do Not Re-Test)
+- **`Top_HighIBS` Bear-Market `PSQ` Shorts:** Bled `-1.5%` to `-2.2%/yr` across every portfolio; bear-market Nasdaq rallies are too violent to fade with `PSQ`.
+- **`Bot_AirPkt` & `Bot_Flow_VRP6` Added to `Bot_VIX_T1`:** `AirPkt` slightly diluted returns; `Flow_VRP6` fired too early (`51d`) and cut modern CAGR by `-2.58%/yr` (`1.33` -> `1.22` Sharpe).
+- **Rule-Based `Bot_VIX_T1` Exits (`10D_Trail`, `50D_SMA`, `RSI2>=95`, `-8%_Stop`):** All trailed the fixed `21d` clock; `-8%_Stop` got shaken out on retests and worsened modern MaxDD to `-25.4%`.
+- **`70/60/35/30` Caps Over 27 Years:** Only added `+0.22%/yr` CAGR over `65/45/35/30` while deepening 27-yr MaxDD by `-3.5%` (`-29.3%` vs `-25.8%`).
+- **Daily 200D SMA on Gold/Bonds, Close-Only `RSI(2)` on Bonds, Macro/Commodity Brakes on `ZROZ`, Uncapped Cash Recycling:** All failed multi-decade stress tests.
+""")
+
+
+if __name__ == "__main__":
+    st.set_page_config(page_title="Multi-Asset Tactical Engine (50/15/25/10)", page_icon="📈", layout="wide")
+    render_portfolio_engine_tab()
