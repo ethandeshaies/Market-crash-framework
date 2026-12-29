@@ -249,3 +249,4 @@ def render_systematic_strategies_tab():
             "High-IBS generalized across `IWM` (+537 bps/yr), `QQQ` (+236 bps/yr), and `TLT` (+229 bps/yr). "
             "`GLD` is intentionally excluded because gold is a breakout/trend asset."
         )
+render_systematic_strategies_tab()
