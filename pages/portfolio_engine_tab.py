@@ -468,7 +468,10 @@ def run_portfolio_engine(
     W = np.zeros((n_b, 4))
     for i in range(w_warm, n_b):
         raw_row = np.array([bw[0] * e_q[i], bw[1] * e_g[i], bw[2] * e_z[i], bw[3] * 1.0])
-        W[i] = recycle_weights_row(raw_row, recycle_pct, cap_arr)
+        row_caps = cap_arr.copy()
+        if q_state_held[i] == -2:
+            row_caps[0] = 0.25
+        W[i] = recycle_weights_row(raw_row, recycle_pct, row_caps)
 
     dW = np.abs(np.diff(W, axis=0, prepend=W[0:1]))
     cost = (dW.sum(axis=1) * slip_bps / 10000.0) + (q_int_sw * W[:, 0] * 10.0 / 10000.0)
