@@ -260,10 +260,12 @@ def render_sector_rotation_tab():
     idx_key = f"rot_idx_{tf}"
 
     # Single source of truth for both the buttons and the dropdown
-    cur_val = st.session_state.get(idx_key, max_idx)
-    if not isinstance(cur_val, (int, np.integer)) or cur_val < 0 or cur_val > max_idx:
+   if (
+        idx_key not in st.session_state
+        or not isinstance(st.session_state[idx_key], (int, np.integer))
+        or not (0 <= st.session_state[idx_key] <= max_idx)
+    ):
         st.session_state[idx_key] = max_idx
-
     def _prev():
         st.session_state[idx_key] = max(0, int(st.session_state[idx_key]) - 1)
 
