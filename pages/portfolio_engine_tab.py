@@ -778,6 +778,7 @@ def render_portfolio_engine_tab():
         d1, d2, d3 = st.columns(3)
         with d1:
             st.markdown("**1. QQQ CleanStack + `v4.2` + `Bot_VIX_T1`**")
+            bot_lbl = "Cover-Only under v4.2" if diag["v42_armed"] else f"1x QQQ, {diag['q_bot_rem']}d rem"
             st.markdown(
                 f"- {chk(diag['v42_armed'])} **v4.2 CapEx Gate Armed** (`Top_200D`: {chk(diag['top_200d_now'])} | `Top_50VIX`: {chk(diag['top_50vix_now'])} | Short Rem: `{diag['q_v42_sh_rem']}d`)\n"
                 f"- {chk(diag['q_bull'])} Bull Regime: `QQQ > 200D` (${diag['q_px']:.2f} vs ${diag['q_sma200']:.2f})\n"
@@ -785,7 +786,7 @@ def render_portfolio_engine_tab():
                 f"- {chk(diag['q_short_active'])} `PSQ` Short Active (Hold: {diag['q_sh_hd']}/10d)\n"
                 f"  - {chk(diag['q_rsi2'] >= 90)} `RSI(2) ≥ 90` ({diag['q_rsi2']:.1f}) | {chk(diag['q_ibs'] >= 0.70)} `IBS ≥ 0.70` ({diag['q_ibs']:.2f})\n"
                 f"  - {chk(diag['q_spy5'] > 2.0)} `QQQ/SPY 5d > 2%` ({diag['q_spy5']:+.2f}%) | {chk(diag['q_post_opex'])} Post-OpEx\n"
-                f"- {chk(diag['q_bot_active'])} **`Bot_VIX_T1`** ({'Cover-Only under v4.2' if diag['v42_armed'] else f'1x QQQ, {diag[\"q_bot_rem\"]}d rem'})\n"
+                f"- {chk(diag['q_bot_active'])} **`Bot_VIX_T1`** ({bot_lbl})\n"
                 f"  - {chk(diag['vix_arm5d'])} Armed (5d): `VIX/VIX3M ≥ 1.05` ({diag['vix_rat']:.2f}) & `VRP ≥ 10` ({diag['vrp']:+.1f})\n"
                 f"  - {chk(diag['vix_roll'])} Rollover: VIX Down or Wick ≤ -5% ({diag['vix_wick']:.1f}%)\n"
                 f"  - {chk(diag['vix_alt'])} Alt Climax: `Ratio ≥ 1.10 & VRP ≥ 8 & Wick ≤ -8%`"
