@@ -545,8 +545,16 @@ def fmt_val(val: float | None, fmt: str = "{:.2f}", suffix: str = "") -> str:
 
 
 # ---------------------------------------------------------------------------
-# 4. LIVE SCORING ENGINE (v4.1 PEAK, PHASE 2 VIX CLIMAX, v3.3 BOTTOM)
+# 4. LIVE SCORING ENGINE — v4.2 (AUTOMATED QUANT + QUALITATIVE OVERLAY + DIAL)
 # ---------------------------------------------------------------------------
+
+def _rolling_pctile_last(s: pd.Series, window: int = 756) -> float | None:
+    s_clean = s.dropna()
+    if len(s_clean) < 60:
+        return None
+    w = s_clean.iloc[-window:] if len(s_clean) > window else s_clean
+    return float(w.rank(pct=True).iloc[-1] * 100.0)
+
 
 def evaluate_models(
     closes: pd.DataFrame,
@@ -579,6 +587,8 @@ def evaluate_models(
     bizd_last = float(bizd_s.iloc[-1]) if not bizd_s.empty else None
     bizd_50 = sma_last(closes, "BIZD", 50)
     btc_last = float(btc_s.iloc[-1]) if not btc_s.empty else None
+    btc_200 = sma_last(closes, "BTC-USD", 200)
+    btc_dd = drawdown_from_high(btc_s, 252)
 
     vix_last = float(vix_s.iloc[-1]) if not vix_s.empty else None
     vix9d_last = float(vix9d_s.iloc[-1]) if not vix9d_s.empty else None
@@ -588,15 +598,20 @@ def evaluate_models(
     vix_term_ratio = (vix_last / vix3m_last) if (vix_last and vix3m_last) else None
     spot_vol_corr = compute_spot_vol_corr(spx_s, vix_s, 10)
 
+    # Tighter RSP/SPY Breadth Divergence: <= -3% off 63d high AND < 50-DMA, OR < 200-DMA
     rsp_spy = (rsp_s / spy_s).dropna()
     rsp_spy_div_60d = False
     rsp_spy_63d_high = False
     if len(rsp_spy) >= 65 and len(spy_s) >= 65:
+        rsp_50 = float(rsp_spy.rolling(50).mean().iloc[-1])
+        rsp_200 = float(rsp_spy.rolling(200).mean().iloc[-1]) if len(rsp_spy) >= 200 else np.nan
+        rsp_last = float(rsp_spy.iloc[-1])
+        rsp_63_hi = float(rsp_spy.iloc[-63:].max())
         rsp_spy_div_60d = bool(
-            (rsp_spy.iloc[-1] < rsp_spy.iloc[-63:].max() * 0.99)
-            or (rsp_spy.iloc[-1] < rsp_spy.rolling(200).mean().iloc[-1] if len(rsp_spy) >= 200 else False)
+            ((rsp_last <= rsp_63_hi * 0.97) and (rsp_last < rsp_50))
+            or (pd.notna(rsp_200) and rsp_last < rsp_200)
         )
-        rsp_spy_63d_high = bool(rsp_spy.iloc[-1] >= rsp_spy.iloc[-63:].max() * 0.998)
+        rsp_spy_63d_high = bool(rsp_last >= rsp_63_hi * 0.998)
 
     canary_tickers = ["^N225", "^KS11", "^TWII", "^AEX"]
     canaries_broken = 0
@@ -613,21 +628,24 @@ def evaluate_models(
                     canaries_broken += 1
                 canary_details.append((tk, last_v, (last_v / sma200_v - 1) * 100, dd_v, broken))
 
-    hy_s = fred.get("BAMLH0A0HYM2", pd.Series(dtype=float))
-    bb_s = fred.get("BAMLH0A1HYBB", pd.Series(dtype=float))
-    ccc_s = fred.get("BAMLH0A3HYC", pd.Series(dtype=float))
-    tips10_s = fred.get("DFII10", pd.Series(dtype=float))
-    t10y2y_s = fred.get("T10Y2Y", pd.Series(dtype=float))
-    dgs2_s = fred.get("DGS2", pd.Series(dtype=float))
-    sofr_s = fred.get("SOFR", pd.Series(dtype=float))
-    iorb_s = fred.get("IORB", pd.Series(dtype=float))
+    # Standardized 3-Year (756d) FRED Percentiles
+    hy_s = fred.get("BAMLH0A0HYM2", pd.Series(dtype=float)).dropna()
+    bb_s = fred.get("BAMLH0A1HYBB", pd.Series(dtype=float)).dropna()
+    ccc_s = fred.get("BAMLH0A3HYC", pd.Series(dtype=float)).dropna()
+    tips10_s = fred.get("DFII10", pd.Series(dtype=float)).dropna()
+    t10y2y_s = fred.get("T10Y2Y", pd.Series(dtype=float)).dropna()
+    dgs2_s = fred.get("DGS2", pd.Series(dtype=float)).dropna()
+    sofr_s = fred.get("SOFR", pd.Series(dtype=float)).dropna()
+    iorb_s = fred.get("IORB", pd.Series(dtype=float)).dropna()
 
     hy_bps = float(hy_s.iloc[-1] * 100) if not hy_s.empty else None
-    hy_pctile = float(hy_s.rank(pct=True).iloc[-1] * 100) if len(hy_s) >= 60 else None
+    hy_pctile = _rolling_pctile_last(hy_s, 756)
+    hy_roll_pct = hy_s.rolling(756, min_periods=60).rank(pct=True) * 100.0
     hy_1y_peak_bps = float(hy_s.iloc[-252:].max() * 100) if len(hy_s) >= 20 else None
-    hy_1y_peak_pctile = float(hy_s.rank(pct=True).iloc[-252:].max() * 100) if len(hy_s) >= 60 else None
+    hy_1y_peak_pctile = float(hy_roll_pct.iloc[-252:].max()) if len(hy_roll_pct.dropna()) >= 20 else None
+
     bb_bps = float(bb_s.iloc[-1] * 100) if not bb_s.empty else None
-    bb_pctile = float(bb_s.rank(pct=True).iloc[-1] * 100) if len(bb_s) >= 60 else None
+    bb_pctile = _rolling_pctile_last(bb_s, 756)
     ccc_bps = float(ccc_s.iloc[-1] * 100) if not ccc_s.empty else None
     tips10 = float(tips10_s.iloc[-1]) if not tips10_s.empty else None
     tips10_2y_low = float(tips10_s.iloc[-504:].min()) if len(tips10_s) >= 60 else None
@@ -637,7 +655,7 @@ def evaluate_models(
     repo_df = pd.concat([sofr_s, iorb_s], axis=1).dropna()
     repo_spread_bps = float((repo_df.iloc[-1, 0] - repo_df.iloc[-1, 1]) * 100) if not repo_df.empty else None
 
-    # --- PILLAR 1: AUTOMATED HYPERSCALER CAPEX / FCF + VALUATION (25 pts) ---
+    # --- AUTOMATED QUANTITATIVE STRUCTURAL SCORE (0–51 pts | Armed >= 38) ---
     lc = hyperscalers.get("latest_complete") if hyperscalers.get("loaded") else None
     if manual["auto_pillar1"] and lc is not None:
         capex_ocf_pct = lc.get("CapEx_OCF_Pct", np.nan)
@@ -655,35 +673,44 @@ def evaluate_models(
         p1_fcf_flag = bool(manual["fcf_neg_manual"])
         p1_source = "MANUAL OVERRIDE"
 
-    p1_score = (10 if manual["top_decile_val"] else 0) + (7 if p1_ocf_flag else 0) + (8 if p1_fcf_flag else 0)
+    p1_quant = (7 if p1_ocf_flag else 0) + (8 if p1_fcf_flag else 0)  # 0–15 pts
+    p2_score = (8 if (rsp_spy_div_60d or manual["force_breadth_div"]) else 0) + min(12, canaries_broken * 3)  # 0–20 pts
 
-    # --- PILLAR 2 & 3 ---
-    p2_score = (8 if (rsp_spy_div_60d or manual["force_breadth_div"]) else 0) + min(12, canaries_broken * 3)
-    p3_score = (
-        (5 if manual["circular_financing"] else 0)
-        + (5 if manual["off_bs_spvs"] else 0)
-        + (5 if manual["customer_conc_ipo"] else 0)
-    )
-
-    # --- PILLAR 4: SCALE-INVARIANT CREDIT & COST OF CAPITAL (20 pts) ---
     real_rate_tight = bool(
         tips10 is not None and (tips10 >= 2.0 or (tips10_2y_low is not None and (tips10 - tips10_2y_low) >= 1.25))
     )
     p4_real_rate = 6 if real_rate_tight else 0
     p4_bizd = 4 if (bizd_last is not None and bizd_50 is not None and bizd_last < bizd_50) else 0
-    p4_priv_manual = 4 if manual["priv_credit_gates_par"] else 0
-    # Scale-invariant BB stress: >= 75th 3Y percentile OR >= 200 bps
     p4_bb = 3 if ((bb_pctile is not None and bb_pctile >= 75.0) or (bb_bps is not None and bb_bps >= 200.0)) else 0
-    # Scale-invariant HY / funding / liquidity stress: HY >= 75th 3Y percentile OR repo >= 25bps OR BTC < 70k
     repo_stressed = (repo_spread_bps is not None and repo_spread_bps >= 25.0)
-    btc_broken = (btc_last is not None and btc_last < 70000.0)
+    # Scale-invariant BTC liquidity stress: < 200-DMA AND <= -20% off 1Y high
+    btc_broken = bool(
+        btc_last is not None and btc_200 is not None and btc_dd is not None
+        and (btc_last < btc_200) and (btc_dd <= -20.0)
+    )
     hy_rel_stressed = (hy_pctile is not None and hy_pctile >= 75.0)
     p4_pub_liq = 3 if (hy_rel_stressed or repo_stressed or btc_broken) else 0
-    p4_score = p4_real_rate + p4_bizd + p4_priv_manual + p4_bb + p4_pub_liq
+    p4_quant = p4_real_rate + p4_bizd + p4_bb + p4_pub_liq  # 0–16 pts
 
-    structural_score = p1_score + p2_score + p3_score + p4_score
+    quant_structural = p1_quant + p2_score + p4_quant  # 0–51 pts (Armed >= 38)
 
-    # --- PILLAR 5: EXECUTION WITH EPICENTER-MUST-BREAK 'AND' INVARIANT (20 pts) ---
+    # --- QUALITATIVE CONVICTION OVERLAY (0–29 pts, decoupled from base trigger) ---
+    qual_val = 10 if manual["top_decile_val"] else 0
+    qual_p3 = (
+        (5 if manual["circular_financing"] else 0)
+        + (5 if manual["off_bs_spvs"] else 0)
+        + (5 if manual["customer_conc_ipo"] else 0)
+    )
+    qual_priv = 4 if manual["priv_credit_gates_par"] else 0
+    qual_overlay = qual_val + qual_p3 + qual_priv  # 0–29 pts
+
+    # --- 2_DIAL_75PCTILE ABOVE-200D SIZING MULTIPLIER ---
+    mkt_struct_pct = ((p2_score + p4_quant) / 36.0) * 100.0
+    qqq_above_200 = bool(qqq_last is not None and qqq_200 is not None and qqq_last > qqq_200)
+    raw_dial = float(np.clip(1.0 - 0.75 * max(0.0, mkt_struct_pct - 50.0) / 50.0, 0.25, 1.0))
+    dial_mult_pct = round((raw_dial if qqq_above_200 else 1.0) * 100.0, 1)
+
+    # --- PILLAR 5: AUTOMATED EXECUTION & CORRELATION (0–20 pts | Spark >= 14) ---
     anti_blowoff_active = bool(
         spot_vol_corr is not None and spot_vol_corr > 0.25 and vix_last is not None and vix_last >= 18.0
     )
@@ -691,19 +718,25 @@ def evaluate_models(
     epi_below_200 = bool(qqq_last is not None and qqq_200 is not None and qqq_last < qqq_200)
     spx_below_50 = bool(spx_last is not None and spx_50 is not None and spx_last < spx_50)
     spx_below_200 = bool(spx_last is not None and spx_200 is not None and spx_last < spx_200)
+    spx_below_20 = bool(spx_last is not None and spx_20 is not None and spx_last < spx_20)
 
-    # Epicenter-Must-Break Invariant: QQQ must break 50-DMA (AND) before full trend points unlock
     p5_trend = (
         (4 if (spx_below_50 and epi_below_50) else (2 if epi_below_50 else 0))
         + (4 if (epi_below_200 and (spx_below_200 or spx_below_50)) else (2 if epi_below_200 else 0))
     )
 
-    spx_below_20 = bool(spx_last is not None and spx_20 is not None and spx_last < spx_20)
-    p5_right_shoulder = (
-        6
-        if (manual["failed_right_shoulder"] and spx_below_20 and epi_below_50)
-        else (3 if (manual["failed_right_shoulder"] and (spx_below_20 or epi_below_50)) else 0)
+    # Automated Right-Shoulder Rejection (matches compute_signal_history) + optional manual override
+    spx_dd_63 = drawdown_from_high(spx_s, 63)
+    recently_below_50 = False
+    if len(spx_s) >= 80:
+        spx_50_ser = spx_s.rolling(50).mean()
+        recently_below_50 = bool((spx_s.iloc[-30:] < spx_50_ser.iloc[-30:]).any())
+    auto_rs_pts = (
+        (3 if (spx_below_20 and epi_below_50) else 0)
+        + (3 if (spx_below_20 and epi_below_50 and recently_below_50 and spx_dd_63 is not None and spx_dd_63 <= -3.0) else 0)
     )
+    manual_rs_pts = 6 if (manual["failed_right_shoulder"] and spx_below_20 and epi_below_50) else 0
+    p5_right_shoulder = max(auto_rs_pts, manual_rs_pts)
 
     corr_confirmed = bool(
         (manual["cor1m"] >= 25.0 and manual["dspx_peaking"])
@@ -719,12 +752,11 @@ def evaluate_models(
         or manual["organic_ai_rev_catchup"]
     )
     execution_score = 0 if reset_triggered else (p5_trend + p5_right_shoulder + p5_corr)
-    v41_total = structural_score + execution_score
+    v42_quant_total = quant_structural + execution_score  # 0–71 pts
 
     # --- MODEL 2: PHASE 2 VIX CLIMAX ---
     vix_p1 = bool(
-        vix_last is not None
-        and vix_last >= 45.0
+        vix_last is not None and vix_last >= 45.0
         and ((vix9d_ratio is not None and vix9d_ratio > 1.15) or (vix_term_ratio is not None and vix_term_ratio > 1.15))
     )
     vvix_lower_high = bool(len(vvix_s) >= 20 and vvix_s.iloc[-1] < vvix_s.iloc[-20:].max() * 0.94)
@@ -733,7 +765,7 @@ def evaluate_models(
     vix_p4 = bool(repo_stressed or manual["fed_verbal_intervention"])
     vix_climax_count = sum([vix_p1, vix_p2, vix_p3, vix_p4])
 
-    # --- MODEL 3: v3.3 HARDENED BOTTOM (SCALE-INVARIANT CREDIT CONFIRMATION) ---
+    # --- MODEL 3: v3.3 HARDENED BOTTOM (TRUE 3Y RELATIVE CREDIT) ---
     b_p1 = bool(manual["silicon_btb_le_080"])
     b_p2_ab = bool(manual["path_a_capex_cut_30"] or manual["path_b_gpu_resale_50"])
     b_p2_c = bool(manual["path_c_accord_20"])
@@ -743,24 +775,18 @@ def evaluate_models(
         and (rsp_spy_63d_high or manual["breadth_20d_thrust"])
         and manual["val_or_eps_reset"]
     )
-
-    # Scale-invariant narrowing: HY hit >= 85th 3Y pctile in past 1Y AND narrowed >= 12% off that peak
     hy_narrowed_rel = bool(
-        hy_bps is not None
-        and hy_1y_peak_bps is not None
-        and hy_1y_peak_pctile is not None
-        and hy_1y_peak_pctile >= 85.0
-        and ((hy_1y_peak_bps - hy_bps) / hy_1y_peak_bps >= 0.12)
+        hy_bps is not None and hy_1y_peak_bps is not None and hy_1y_peak_pctile is not None
+        and hy_1y_peak_pctile >= 85.0 and ((hy_1y_peak_bps - hy_bps) / hy_1y_peak_bps >= 0.12)
     )
-    curve_bull_steepening = False
-    if len(t10y2y_s) >= 22 and len(dgs2_s) >= 22:
-        curve_bull_steepening = bool(
-            (t10y2y_s.iloc[-1] > t10y2y_s.iloc[-21]) and (dgs2_s.iloc[-1] < dgs2_s.iloc[-21])
-        )
+    curve_bull_steepening = bool(
+        len(t10y2y_s) >= 22 and len(dgs2_s) >= 22
+        and (t10y2y_s.iloc[-1] > t10y2y_s.iloc[-21]) and (dgs2_s.iloc[-1] < dgs2_s.iloc[-21])
+    )
     b_p4 = bool(hy_narrowed_rel and bizd_above_50 and curve_bull_steepening)
     bottom_count = sum([b_p1, b_p2, b_p3, b_p4])
 
-    # --- CLOSED-LOOP STATE MACHINE (DEACTIVATION CHECK) ---
+    # --- CLOSED-LOOP STATE MACHINE ---
     deactivated_path_a = bool(manual["auto_pillar1"] and lc is not None and not p1_ocf_flag and not p1_fcf_flag)
     deactivated_path_b = bool(not manual["top_decile_val"] and manual["val_or_eps_reset"])
     deactivated_path_c = bool(manual["path_c_accord_20"])
@@ -772,9 +798,9 @@ def evaluate_models(
         cycle_state = "ACT II: VIX CLIMAX"
     elif reset_triggered:
         cycle_state = "INVALIDATED / RESET GATE"
-    elif structural_score >= 65 and execution_score >= 14 and not anti_blowoff_active:
-        cycle_state = "BUST ACTIVE (ARMED + SPARK)"
-    elif structural_score >= 65:
+    elif quant_structural >= 38 and execution_score >= 14 and not anti_blowoff_active:
+        cycle_state = "BUST ACTIVE (QUANT ARMED + SPARK)"
+    elif quant_structural >= 38:
         cycle_state = "ARMED REGIME (HUNT BOUNCE REJECTION)"
     else:
         cycle_state = "EXPANSION / PRE-PEAK"
@@ -784,8 +810,8 @@ def evaluate_models(
         "live": {
             "spx": spx_last, "spx_20": spx_20, "spx_50": spx_50, "spx_200": spx_200, "spx_dd": spx_dd,
             "qqq": qqq_last, "qqq_50": qqq_50, "qqq_200": qqq_200, "qqq_dd": qqq_dd,
-            "epi_below_50": epi_below_50, "epi_below_200": epi_below_200,
-            "bizd": bizd_last, "bizd_50": bizd_50, "btc": btc_last,
+            "epi_below_50": epi_below_50, "epi_below_200": epi_below_200, "qqq_above_200": qqq_above_200,
+            "bizd": bizd_last, "bizd_50": bizd_50, "btc": btc_last, "btc_broken": btc_broken,
             "vix": vix_last, "vix9d": vix9d_last, "vix3m": vix3m_last, "vvix": vvix_last,
             "vix9d_ratio": vix9d_ratio, "vix_term_ratio": vix_term_ratio, "spot_vol_corr": spot_vol_corr,
             "hy_bps": hy_bps, "hy_pctile": hy_pctile, "bb_bps": bb_bps, "bb_pctile": bb_pctile, "ccc_bps": ccc_bps,
@@ -797,26 +823,22 @@ def evaluate_models(
             "p1_source": p1_source, "p1_ocf_flag": p1_ocf_flag, "p1_fcf_flag": p1_fcf_flag,
         },
         "v41": {
-            "p1": p1_score, "p2": p2_score, "p3": p3_score, "p4": p4_score,
-            "structural": structural_score,
+            "p1": p1_quant, "p2": p2_score, "p3": qual_p3, "p4": p4_quant,
+            "structural": quant_structural, "qual_overlay": qual_overlay,
+            "mkt_struct_pct": mkt_struct_pct, "dial_mult_pct": dial_mult_pct,
             "p5_trend": p5_trend, "p5_right_shoulder": p5_right_shoulder, "p5_corr": p5_corr,
-            "execution": execution_score, "total": v41_total,
+            "execution": execution_score, "total": v42_quant_total,
             "anti_blowoff_active": anti_blowoff_active, "reset_triggered": reset_triggered,
-            "armed": structural_score >= 65,
-            "triggered": (structural_score >= 65 and execution_score >= 14 and not reset_triggered and not anti_blowoff_active),
+            "armed": quant_structural >= 38,
+            "triggered": (quant_structural >= 38 and execution_score >= 14 and not reset_triggered and not anti_blowoff_active),
         },
-        "vix_climax": {
-            "p1": vix_p1, "p2": vix_p2, "p3": vix_p3, "p4": vix_p4, "count": vix_climax_count,
-        },
-        "v33_bottom": {
-            "p1": b_p1, "p2": b_p2, "p2_ab": b_p2_ab, "p2_c": b_p2_c,
-            "p3": b_p3, "p4": b_p4, "count": bottom_count,
-        },
+        "vix_climax": {"p1": vix_p1, "p2": vix_p2, "p3": vix_p3, "p4": vix_p4, "count": vix_climax_count},
+        "v33_bottom": {"p1": b_p1, "p2": b_p2, "p2_ab": b_p2_ab, "p2_c": b_p2_c, "p3": b_p3, "p4": b_p4, "count": bottom_count},
     }
 
 
 # ---------------------------------------------------------------------------
-# 5. VECTORIZED HISTORICAL SIGNAL ENGINE (ZERO LOOK-AHEAD BIAS)
+# 5. VECTORIZED HISTORICAL SIGNAL ENGINE — v4.2 PARITY
 # ---------------------------------------------------------------------------
 
 def compute_signal_history(
@@ -826,7 +848,6 @@ def compute_signal_history(
     hyperscalers: dict,
     use_fundamental_schedule: bool = True,
 ) -> pd.DataFrame:
-    """Compute daily history for v4.1 Peak, Pure Market-Only Score, VIX Climax & v3.3 Bottom."""
     if closes.empty or "^GSPC" not in closes:
         return pd.DataFrame()
 
@@ -850,11 +871,8 @@ def compute_signal_history(
     vix3m = align(closes["^VIX3M"]) if "^VIX3M" in closes else pd.Series(np.nan, index=idx)
     vvix = align(closes["^VVIX"]) if "^VVIX" in closes else pd.Series(np.nan, index=idx)
 
-    spx_20 = spx.rolling(20).mean()
-    spx_50 = spx.rolling(50).mean()
-    spx_200 = spx.rolling(200).mean()
-    qqq_50 = qqq.rolling(50).mean()
-    qqq_200 = qqq.rolling(200).mean()
+    spx_20, spx_50, spx_200 = spx.rolling(20).mean(), spx.rolling(50).mean(), spx.rolling(200).mean()
+    qqq_50, qqq_200 = qqq.rolling(50).mean(), qqq.rolling(200).mean()
     bizd_50 = bizd.rolling(50).mean()
 
     hy_bps = align(fred.get("BAMLH0A0HYM2")) * 100.0
@@ -864,31 +882,19 @@ def compute_signal_history(
     dgs2 = align(fred.get("DGS2"))
     repo_bps = (align(fred.get("SOFR")) - align(fred.get("IORB"))) * 100.0
 
-    cor1m = align(cboe.get("COR1M"))
-    dspx = align(cboe.get("DSPX"))
-    skew = align(cboe.get("SKEW"))
+    cor1m, dspx, skew = align(cboe.get("COR1M")), align(cboe.get("DSPX")), align(cboe.get("SKEW"))
     skew_pctile = skew.rolling(252, min_periods=60).rank(pct=True) * 100.0
 
-    # --- Pillar 1 & 3 + Private Credit Schedule (44 pts max) ---
-    p1 = pd.Series(0.0, index=idx)
-    p3 = pd.Series(0.0, index=idx)
-    p4_priv_sched = pd.Series(0.0, index=idx)
-
+    # --- Pillar 1 Automated Cash Flow (0–15 pts) ---
+    p1_quant = pd.Series(0.0, index=idx)
     if use_fundamental_schedule:
-        p1 += np.where(idx >= pd.Timestamp(FUNDAMENTAL_ACTIVATION_DATES["top_decile_val"]), 10.0, 0.0)
-        # Split Monopoly Stopwatch fallback prior to automated quarterly filings window
         ocf_pts = pd.Series(np.where(idx >= pd.Timestamp(FUNDAMENTAL_ACTIVATION_DATES["capex_gt_50_ocf"]), 7.0, 0.0), index=idx)
         fcf_pts = pd.Series(np.where(idx >= pd.Timestamp(FUNDAMENTAL_ACTIVATION_DATES["fcf_negative"]), 8.0, 0.0), index=idx)
-
-        # Overwrite with live point-in-time automated quarterly cash-flow filings (45d lag) where available
         if hyperscalers.get("loaded") and not hyperscalers["agg_df"].empty:
             comp = hyperscalers["agg_df"][hyperscalers["agg_df"]["Complete_Quarter"]].sort_values("Effective_Date")
             if not comp.empty:
                 first_eff = comp["Effective_Date"].iloc[0]
-                auto_ocf = pd.Series(
-                    np.where(comp["CapEx_OCF_Pct"] >= 50.0, 7.0, 0.0),
-                    index=comp["Effective_Date"],
-                ).reindex(idx, method="ffill")
+                auto_ocf = pd.Series(np.where(comp["CapEx_OCF_Pct"] >= 50.0, 7.0, 0.0), index=comp["Effective_Date"]).reindex(idx, method="ffill")
                 auto_fcf = pd.Series(
                     np.where((comp["FCF_B"] < 0.0) | (comp["Neg_FCF_Count"] >= 3) | (comp["CapEx_OCF_Pct"] >= 90.0), 8.0, 0.0),
                     index=comp["Effective_Date"],
@@ -896,113 +902,92 @@ def compute_signal_history(
                 mask = idx >= first_eff
                 ocf_pts.loc[mask] = auto_ocf.loc[mask].fillna(ocf_pts.loc[mask])
                 fcf_pts.loc[mask] = auto_fcf.loc[mask].fillna(fcf_pts.loc[mask])
+        p1_quant = ocf_pts + fcf_pts
 
-        p1 += ocf_pts + fcf_pts
-        p3 += np.where(idx >= pd.Timestamp(FUNDAMENTAL_ACTIVATION_DATES["circular_financing"]), 5.0, 0.0)
-        p3 += np.where(idx >= pd.Timestamp(FUNDAMENTAL_ACTIVATION_DATES["off_bs_spvs"]), 5.0, 0.0)
-        p3 += np.where(idx >= pd.Timestamp(FUNDAMENTAL_ACTIVATION_DATES["customer_conc_ipo"]), 5.0, 0.0)
-        p4_priv_sched += np.where(idx >= pd.Timestamp(FUNDAMENTAL_ACTIVATION_DATES["priv_credit_gates_par"]), 4.0, 0.0)
-
-    # --- Pillar 2: Breadth & 4 Global Canaries (20 pts, 100% Market-Driven) ---
+    # --- Pillar 2: Tighter Breadth & 4 Global Canaries (0–20 pts) ---
     rsp_spy = rsp / spy
-    rsp_spy_200 = rsp_spy.rolling(200).mean()
-    rsp_div = (rsp_spy < rsp_spy.rolling(63).max() * 0.99) | (rsp_spy < rsp_spy_200)
+    rsp_div = ((rsp_spy <= rsp_spy.rolling(63).max() * 0.97) & (rsp_spy < rsp_spy.rolling(50).mean())) | (rsp_spy < rsp_spy.rolling(200).mean())
     p2_breadth = rsp_div.fillna(False).astype(float) * 8.0
 
     canaries_broken = pd.Series(0.0, index=idx)
     for tk in ["^N225", "^KS11", "^TWII", "^AEX"]:
         if tk in closes:
             cs = align(closes[tk])
-            cs_200 = cs.rolling(200).mean()
             cs_dd = (cs / cs.rolling(252, min_periods=20).max() - 1.0) * 100.0
-            canaries_broken += ((cs < cs_200) | (cs_dd <= -8.0)).fillna(False).astype(float)
-    p2_canaries = (canaries_broken * 3.0).clip(upper=12.0)
-    p2 = p2_breadth + p2_canaries
+            canaries_broken += ((cs < cs.rolling(200).mean()) | (cs_dd <= -8.0)).fillna(False).astype(float)
+    p2 = p2_breadth + (canaries_broken * 3.0).clip(upper=12.0)
 
-    # --- Pillar 4: Scale-Invariant Credit & Cost of Capital (16 Market + 4 Schedule) ---
+    # --- Pillar 4: True 3Y (756d) Credit & Scale-Invariant BTC (0–16 pts) ---
     tips_2y_low = tips10.rolling(504, min_periods=60).min()
     p4_real = ((tips10 >= 2.0) | ((tips10 - tips_2y_low) >= 1.25)).fillna(False).astype(float) * 6.0
     p4_bizd = (bizd < bizd_50).fillna(False).astype(float) * 4.0
 
-    bb_pct = bb_bps.rolling(504, min_periods=60).rank(pct=True) * 100.0
-    hy_pct = hy_bps.rolling(504, min_periods=60).rank(pct=True) * 100.0
+    bb_pct = bb_bps.rolling(756, min_periods=60).rank(pct=True) * 100.0
+    hy_pct = hy_bps.rolling(756, min_periods=60).rank(pct=True) * 100.0
     p4_bb = ((bb_pct >= 75.0) | (bb_bps >= 200.0)).fillna(False).astype(float) * 3.0
     repo_stress = repo_bps >= 25.0
-    btc_stress = (idx >= pd.Timestamp("2025-01-01")) & (btc < 70000.0)
+    btc_dd_1y = (btc / btc.rolling(252, min_periods=20).max() - 1.0) * 100.0
+    btc_stress = (btc < btc.rolling(200).mean()) & (btc_dd_1y <= -20.0)
     p4_liq = ((hy_pct >= 75.0) | repo_stress | btc_stress).fillna(False).astype(float) * 3.0
-
     p4_market = p4_real + p4_bizd + p4_bb + p4_liq
-    p4 = p4_market + p4_priv_sched
 
-    structural = p1 + p2 + p3 + p4
+    structural = p1_quant + p2 + p4_market  # 0–51 pts
 
-    # --- Pillar 5: Execution with Epicenter-Must-Break 'AND' Invariant (20 pts) ---
-    epi_blw_50 = (qqq < qqq_50).fillna(False)
-    epi_blw_200 = (qqq < qqq_200).fillna(False)
-    spx_blw_50 = (spx < spx_50).fillna(False)
-    spx_blw_200 = (spx < spx_200).fillna(False)
+    # --- Pillar 5: Execution + Anti-Blow-Off Stand-Down (0–20 pts) ---
+    epi_blw_50, epi_blw_200 = (qqq < qqq_50).fillna(False), (qqq < qqq_200).fillna(False)
+    spx_blw_50, spx_blw_200 = (spx < spx_50).fillna(False), (spx < spx_200).fillna(False)
 
-    p5_trend = (
+    p5_trend = pd.Series(
         np.where(spx_blw_50 & epi_blw_50, 4.0, np.where(epi_blw_50, 2.0, 0.0))
-        + np.where(epi_blw_200 & (spx_blw_200 | spx_blw_50), 4.0, np.where(epi_blw_200, 2.0, 0.0))
+        + np.where(epi_blw_200 & (spx_blw_200 | spx_blw_50), 4.0, np.where(epi_blw_200, 2.0, 0.0)),
+        index=idx,
     )
-    p5_trend = pd.Series(p5_trend, index=idx)
-
     spx_dd_63 = (spx / spx.rolling(63, min_periods=10).max() - 1.0) * 100.0
     recently_below_50 = spx_blw_50.rolling(30).max().fillna(0).astype(bool)
     p5_rs = (
         ((spx < spx_20) & epi_blw_50).fillna(False).astype(float) * 3.0
         + ((spx < spx_20) & epi_blw_50 & recently_below_50 & (spx_dd_63 <= -3.0)).fillna(False).astype(float) * 3.0
     )
-
     dspx_peaking = (dspx < dspx.rolling(10).max() * 0.97) | (cor1m.diff(5) > 3.0)
     corr_confirm = (((cor1m >= 25.0) & dspx_peaking) | ((skew_pctile >= 90.0) & (bizd < bizd_50))) & epi_blw_50
     p5_corr = corr_confirm.fillna(False).astype(float) * 6.0
 
     reset_gate = ((spx > spx_50).rolling(5).sum() == 5) & (bizd > bizd_50)
-    execution = pd.Series(np.where(reset_gate.fillna(False), 0.0, p5_trend + p5_rs + p5_corr), index=idx)
+    spot_vol_corr = spx.pct_change().rolling(10).corr(vix.diff())
+    anti_blowoff = ((spot_vol_corr > 0.25) & (vix >= 18.0)).fillna(False)
 
-    v41_total = structural + execution
+    execution = pd.Series(np.where(reset_gate.fillna(False), 0.0, p5_trend + p5_rs + p5_corr), index=idx)
+    v42_total = structural + execution
     market_only_pct = ((p2 + p4_market + execution) / 56.0) * 100.0
 
-    # --- Phase 2 VIX Climax (0-4) ---
+    # --- Phase 2 VIX Climax & v3.3 Market Bottom Proxy ---
     vc_p1 = (vix >= 45.0) & (((vix9d / vix) > 1.15) | ((vix / vix3m) > 1.15))
     vc_p2 = (vix >= 40.0) & (vvix < vvix.rolling(20).max() * 0.94)
-    vc_p3 = cor1m >= 70.0
-    vc_p4 = repo_stress
     vix_climax = (
-        vc_p1.fillna(False).astype(int)
-        + vc_p2.fillna(False).astype(int)
-        + vc_p3.fillna(False).astype(int)
-        + vc_p4.fillna(False).astype(int)
+        vc_p1.fillna(False).astype(int) + vc_p2.fillna(False).astype(int)
+        + (cor1m >= 70.0).fillna(False).astype(int) + repo_stress.fillna(False).astype(int)
     )
-
-    # --- v3.3 Scale-Invariant Market Bottom Proxy (0-2 Market Pillars) ---
     rsp_63_hi = rsp_spy >= rsp_spy.rolling(63).max() * 0.998
     hy_1y_pk = hy_bps.rolling(252, min_periods=20).max()
     hy_1y_pk_pct = hy_pct.rolling(252, min_periods=20).max()
     hy_narrow = (hy_1y_pk_pct >= 85.0) & (((hy_1y_pk - hy_bps) / hy_1y_pk) >= 0.12)
     bull_steep = (t10y2y > t10y2y.shift(21)) & (dgs2 < dgs2.shift(21))
-    bot_p4 = hy_narrow & (bizd > bizd_50) & bull_steep
-    bottom_mkt = rsp_63_hi.fillna(False).astype(int) + bot_p4.fillna(False).astype(int)
+    bottom_mkt = rsp_63_hi.fillna(False).astype(int) + (hy_narrow & (bizd > bizd_50) & bull_steep).fillna(False).astype(int)
 
     return pd.DataFrame(
         {
             "SPX": spx,
-            "v41_Total": v41_total,
-            "Structural_80": structural,
+            "v41_Total": (v42_total / 71.0) * 100.0,  # Normalized 0–100 for existing chart axes
+            "Structural_80": (structural / 51.0) * 80.0,
             "Execution_20": execution,
             "Market_Only_100": market_only_pct,
             "VIX_Climax_4": vix_climax,
             "Bottom_Mkt_2": bottom_mkt,
-            "COR1M": cor1m,
-            "DSPX": dspx,
-            "SKEW_Pctile": skew_pctile,
-            "Trigger_Active": (structural >= 65.0) & (execution >= 14.0) & (~reset_gate.fillna(False)),
+            "COR1M": cor1m, "DSPX": dspx, "SKEW_Pctile": skew_pctile,
+            "Trigger_Active": (structural >= 38.0) & (execution >= 14.0) & (~reset_gate.fillna(False)) & (~anti_blowoff),
         },
         index=idx,
     )
-
 
 # ---------------------------------------------------------------------------
 # 6. PLOTLY VISUALIZATION BUILDERS
