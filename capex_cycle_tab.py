@@ -1,19 +1,11 @@
 """
 Global Capex Bust Cycle Framework — Standalone Dashboard & Drop-In Streamlit Tab
-Models: v4.1 Peak (80pt Structural + 20pt Execution) | Phase 2 VIX Climax | v3.3 Bottom
+Models: v4.2 Peak (51pt Quant Structural + 20pt Execution + 29pt Qualitative Overlay) | Phase 2 VIX Climax | v3.3 Bottom
 Includes:
-  - Automated Pillar 1 Quarterly Hyperscaler Cash-Flow Tracker (MSFT, GOOGL, AMZN, META, ORCL)
-  - Live yfinance + FRED + Cboe (COR1M/DSPX/SKEW) feeds
-  - Epicenter-Must-Break AND Invariant + Scale-Invariant Credit Stress + Deactivation State Machine
-  - Vectorized Signal Strength History Over Time (Zero Look-Ahead Bias)
-
-Run standalone:
-    streamlit run Capp.py
-
-Integrate later as a tab:
-    from Capp import render_capex_cycle_tab
-    with tab_capex:
-        render_capex_cycle_tab()
+- Automated Pillar 1 Quarterly Hyperscaler Cash-Flow Tracker (MSFT, GOOGL, AMZN, META, ORCL)
+- Live yfinance + FRED + Cboe (COR1M/DSPX/SKEW) feeds
+- Epicenter-Must-Break AND Invariant + Scale-Invariant Credit Stress + Deactivation State Machine
+- Trigger Watch List (Pending vs. Flipped) + Vectorized Signal Strength History Over Time
 """
 
 from __future__ import annotations
@@ -92,8 +84,7 @@ HISTORICAL_CLUSTERS = [
     },
     {
         "Cluster": 9, "Shock": "1929 Interwar Crash & Great Depression", "Era": "1920–1998",
-        "Countries": "US (#12), Weimar Germany (#13)", "Cases": 2,
-        "Peak": "May '27 (DE) / Sep '29 (US)", "Trough": "Jul '32 / Mar '33",
+        "Countries": "US (#12), Weimar Germany (#13)", "Cases": 2, "Peak": "May '27 (DE) / Sep '29 (US)", "Trough": "Jul '32 / Mar '33",
         "Duration_Months": 38, "Drawdown_Pct": -80, "Cohort": "Mixed",
         "Cleansing": "Deflationary (Path A/B)",
         "Notes": "Audited: Berlin Exchange closed Jul '31–Apr '32; US Path C gold devaluation hit Apr '33.",
@@ -233,7 +224,6 @@ MODERN_OVERRIDES = pd.DataFrame(
     ]
 )
 
-# Split date-stamped schedule for off-API pillars & pre-Yahoo-window fallback (fixes March 2026 false trigger)
 FUNDAMENTAL_ACTIVATION_DATES = {
     "top_decile_val": "2024-11-01",        # 10 pts: CAPE >= 90th pctile
     "capex_gt_50_ocf": "2025-10-01",       # 7 pts: Hyperscaler CapEx > 50% OCF (Q3 '25)
@@ -416,7 +406,7 @@ def fetch_hyperscaler_cashflows(tickers: tuple[str, ...] = tuple(HYPERSCALER_TIC
                 cap_raw = capex_s.get(col, np.nan)
                 if pd.isna(ocf_v) or pd.isna(cap_raw):
                     continue
-                cap_v = abs(float(cap_raw))  # Always positive spend
+                cap_v = abs(float(cap_raw))
                 ocf_f = float(ocf_v)
                 fcf_f = float(fcf_s.get(col)) if (fcf_s is not None and pd.notna(fcf_s.get(col, np.nan))) else (ocf_f - cap_v)
                 cal_q = str(pd.Period(dt, freq="Q"))
@@ -435,7 +425,6 @@ def fetch_hyperscaler_cashflows(tickers: tuple[str, ...] = tuple(HYPERSCALER_TIC
                 tk_df = pd.DataFrame(tk_rows).sort_values("Period_End")
                 latest = tk_df.iloc[-1]
                 ttm = tk_df.tail(4)
-                ttm_ocf = ttm["OCF_B"].sum()
                 ttm_capex = ttm["CapEx_B"].sum()
                 ttm_fcf = ttm["FCF_B"].sum()
                 company_latest.append(
@@ -464,7 +453,6 @@ def fetch_hyperscaler_cashflows(tickers: tuple[str, ...] = tuple(HYPERSCALER_TIC
         }
 
     raw_df = pd.DataFrame(records).sort_values(["Cal_Quarter", "Ticker"])
-    # Deduplicate if a company somehow reports two dates in the same calendar quarter
     raw_df = raw_df.sort_values("Period_End").drop_duplicates(subset=["Ticker", "Cal_Quarter"], keep="last")
 
     agg = (
@@ -482,7 +470,6 @@ def fetch_hyperscaler_cashflows(tickers: tuple[str, ...] = tuple(HYPERSCALER_TIC
     agg["CapEx_OCF_Pct"] = np.where(agg["OCF_B"] > 0, (agg["CapEx_B"] / agg["OCF_B"]) * 100.0, np.nan)
     min_peers = max(3, len(tickers) - 1)
     agg["Complete_Quarter"] = agg["Peers_Reported"] >= min_peers
-    # Apply 45-day SEC filing lag for honest point-in-time historical scoring
     agg["Effective_Date"] = agg["Max_Period_End"] + pd.Timedelta(days=45)
 
     complete_qtrs = agg[agg["Complete_Quarter"]]
@@ -683,7 +670,6 @@ def evaluate_models(
     p4_bizd = 4 if (bizd_last is not None and bizd_50 is not None and bizd_last < bizd_50) else 0
     p4_bb = 3 if ((bb_pctile is not None and bb_pctile >= 75.0) or (bb_bps is not None and bb_bps >= 200.0)) else 0
     repo_stressed = (repo_spread_bps is not None and repo_spread_bps >= 25.0)
-    # Scale-invariant BTC liquidity stress: < 200-DMA AND <= -20% off 1Y high
     btc_broken = bool(
         btc_last is not None and btc_200 is not None and btc_dd is not None
         and (btc_last < btc_200) and (btc_dd <= -20.0)
@@ -725,7 +711,6 @@ def evaluate_models(
         + (4 if (epi_below_200 and (spx_below_200 or spx_below_50)) else (2 if epi_below_200 else 0))
     )
 
-    # Automated Right-Shoulder Rejection (matches compute_signal_history) + optional manual override
     spx_dd_63 = drawdown_from_high(spx_s, 63)
     recently_below_50 = False
     if len(spx_s) >= 80:
@@ -805,8 +790,77 @@ def evaluate_models(
     else:
         cycle_state = "EXPANSION / PRE-PEAK"
 
+    # --- WATCH LIST PAYLOAD (EXACT PARITY WITH SCORING ENGINE) ---
+    watchlist = [
+        {
+            "group": "v4.2 Structural (0–51)", "name": "P1A: Hyperscaler CapEx >= 50% OCF",
+            "current": f"{lc['CapEx_OCF_Pct']:.1f}%" if (manual["auto_pillar1"] and lc is not None and pd.notna(lc.get("CapEx_OCF_Pct"))) else ("Manual ON" if p1_ocf_flag else "Manual OFF"),
+            "target": ">= 50.0% OCF", "points": 7, "flipped": p1_ocf_flag,
+        },
+        {
+            "group": "v4.2 Structural (0–51)", "name": "P1B: Hyperscaler FCF < 0 (or >=3/5 Neg / >=90% OCF)",
+            "current": f"${lc['FCF_B']:+.1f}B ({int(lc['Neg_FCF_Count'])}/5 Neg)" if (manual["auto_pillar1"] and lc is not None) else ("Manual ON" if p1_fcf_flag else "Manual OFF"),
+            "target": "Agg FCF < $0 or >=3/5 Neg", "points": 8, "flipped": p1_fcf_flag,
+        },
+        {
+            "group": "v4.2 Structural (0–51)", "name": "P2A: RSP/SPY Breadth Divergence",
+            "current": "Diverging" if (rsp_spy_div_60d or manual["force_breadth_div"]) else "Intact",
+            "target": "<= -3% off 63d hi & <50D (or <200D)", "points": 8, "flipped": bool(rsp_spy_div_60d or manual["force_breadth_div"]),
+        },
+        {
+            "group": "v4.2 Structural (0–51)", "name": "P4A: 10Y Real Yield Tight",
+            "current": fmt_val(tips10, "{:.2f}", "%"),
+            "target": ">= 2.00% or +125 bps off 2Y low", "points": 6, "flipped": real_rate_tight,
+        },
+        {
+            "group": "v4.2 Structural (0–51)", "name": "P4B: Private Credit Proxy (BIZD)",
+            "current": f"{fmt_val(bizd_last)} vs 50D {fmt_val(bizd_50)}",
+            "target": "BIZD < 50-DMA", "points": 4, "flipped": p4_bizd > 0,
+        },
+        {
+            "group": "v4.2 Structural (0–51)", "name": "P4C: BB Credit Spread Stress",
+            "current": f"{fmt_val(bb_bps, '{:.0f}', ' bps')} ({fmt_val(bb_pctile, '{:.0f}', '%ile')})",
+            "target": ">= 75th 3Y %ile or >= 200 bps", "points": 3, "flipped": p4_bb > 0,
+        },
+        {
+            "group": "v4.2 Structural (0–51)", "name": "P4D: Public Liquidity Stress (HY / Repo / BTC)",
+            "current": f"HY {fmt_val(hy_pctile, '{:.0f}', '%ile')} | Repo {fmt_val(repo_spread_bps, '{:+.0f}', 'bps')} | BTC {'BROKEN' if btc_broken else 'OK'}",
+            "target": "HY >=75%ile, Repo >=25bps, or BTC <200D & -20%", "points": 3, "flipped": p4_pub_liq > 0,
+        },
+        {
+            "group": "Pillar 5 Execution (0–20)", "name": "P5A-1: 50-DMA Break (SPX & QQQ)",
+            "current": f"SPX<50D: {spx_below_50} | QQQ<50D: {epi_below_50}",
+            "target": "Both SPX & QQQ < 50-DMA", "points": 4, "flipped": bool(spx_below_50 and epi_below_50),
+        },
+        {
+            "group": "Pillar 5 Execution (0–20)", "name": "P5A-2: 200-DMA Break (QQQ & SPX Confirm)",
+            "current": f"QQQ<200D: {epi_below_200} | SPX<200D: {spx_below_200}",
+            "target": "QQQ < 200-DMA & SPX < 50/200-DMA", "points": 4, "flipped": bool(epi_below_200 and (spx_below_200 or spx_below_50)),
+        },
+        {
+            "group": "Pillar 5 Execution (0–20)", "name": "P5B: Failed Right-Shoulder Rejection",
+            "current": f"SPX<20D: {spx_below_20} | 63d DD: {fmt_val(spx_dd_63, '{:+.1f}', '%')}",
+            "target": "SPX<20D + QQQ<50D + 30d<50D + <=-3% DD", "points": 6, "flipped": p5_right_shoulder >= 6,
+        },
+        {
+            "group": "Pillar 5 Execution (0–20)", "name": "P5C: Correlation / Skew Confirmation",
+            "current": f"COR1M {manual['cor1m']:.1f} | DSPX Peak: {manual['dspx_peaking']} | Skew {manual['skew_pctile']}%ile",
+            "target": "(COR1M>=25 & DSPX peak, or Skew>=90% & BIZD<50D) & QQQ<50D", "points": 6, "flipped": p5_corr > 0,
+        },
+    ]
+    for tk, lv, d200, dd_v, brk in canary_details:
+        watchlist.append({
+            "group": "v4.2 Structural (0–51)",
+            "name": f"P2B Canary: {GLOBAL_LABELS.get(tk, tk)}",
+            "current": f"vs 200D: {d200:+.1f}% | 1Y DD: {dd_v:+.1f}%",
+            "target": "< 200-DMA or <= -8.0% 1Y DD",
+            "points": 3,
+            "flipped": brk,
+        })
+
     return {
         "cycle_state": cycle_state,
+        "watchlist": watchlist,
         "live": {
             "spx": spx_last, "spx_20": spx_20, "spx_50": spx_50, "spx_200": spx_200, "spx_dd": spx_dd,
             "qqq": qqq_last, "qqq_50": qqq_50, "qqq_200": qqq_200, "qqq_dd": qqq_dd,
@@ -977,8 +1031,8 @@ def compute_signal_history(
     return pd.DataFrame(
         {
             "SPX": spx,
-            "v41_Total": (v42_total / 71.0) * 100.0,  # Normalized 0–100 for existing chart axes
-            "Structural_80": (structural / 51.0) * 80.0,
+            "v41_Total": (v42_total / 71.0) * 100.0,  # Normalized 0–100 (52/71 = 73.2)
+            "Structural_80": (structural / 51.0) * 80.0,  # Normalized 0–80 (38/51 = 59.6)
             "Execution_20": execution,
             "Market_Only_100": market_only_pct,
             "VIX_Climax_4": vix_climax,
@@ -989,8 +1043,9 @@ def compute_signal_history(
         index=idx,
     )
 
+
 # ---------------------------------------------------------------------------
-# 6. PLOTLY VISUALIZATION BUILDERS
+# 6. PLOTLY VISUALIZATION BUILDERS & WATCH LIST RENDERER
 # ---------------------------------------------------------------------------
 
 def plot_v41_gauges(v41: dict) -> go.Figure:
@@ -998,7 +1053,7 @@ def plot_v41_gauges(v41: dict) -> go.Figure:
         rows=1,
         cols=2,
         specs=[[{"type": "indicator"}, {"type": "indicator"}]],
-        subplot_titles=("v4.1 Structural Fragility ('Fuel')", "Pillar 5 Execution & Correlation ('Spark')"),
+        subplot_titles=("v4.2 Quant Structural ('Fuel')", "Pillar 5 Execution & Correlation ('Spark')"),
     )
     fig.add_trace(
         go.Indicator(
@@ -1013,7 +1068,7 @@ def plot_v41_gauges(v41: dict) -> go.Figure:
                     {"range": [25, 38], "color": "rgba(255,161,90,0.22)"},
                     {"range": [38, 51], "color": "rgba(239,85,59,0.28)"},
                 ],
-                "threshold": {"line": {"color": "#EF553B", "width": 3}, "thickness": 0.8, "value": 65},
+                "threshold": {"line": {"color": "#EF553B", "width": 3}, "thickness": 0.8, "value": 38},
             },
         ),
         row=1, col=1,
@@ -1038,6 +1093,40 @@ def plot_v41_gauges(v41: dict) -> go.Figure:
     )
     fig.update_layout(height=265, margin=dict(l=20, r=20, t=50, b=10), paper_bgcolor="rgba(0,0,0,0)")
     return fig
+
+
+def render_trigger_watchlist(res: dict) -> None:
+    v41 = res["v41"]
+    watchlist = res.get("watchlist", [])
+    pending = [t for t in watchlist if not t["flipped"]]
+    active = [t for t in watchlist if t["flipped"]]
+
+    st.subheader("Trigger Watch List — What Still Needs to Flip")
+
+    w1, w2, w3, w4 = st.columns(4)
+    struct_gap = max(0, 38 - v41["structural"])
+    exec_gap = max(0, 14 - v41["execution"])
+    w1.metric("Quant Structural", f"{v41['structural']} / 51", "ARMED (>=38)" if struct_gap == 0 else f"{struct_gap} pts to Armed")
+    w2.metric("Pillar 5 Execution", f"{v41['execution']} / 20", "SPARK ACTIVE (>=14)" if exec_gap == 0 else f"{exec_gap} pts to Spark")
+    w3.metric("Qualitative Overlay", f"{v41['qual_overlay']} / 29", "Conviction Layer (Decoupled)")
+    w4.metric("Above-200D Sizing Dial", f"{v41['dial_mult_pct']:.0f}%", f"Mkt Struct: {v41['mkt_struct_pct']:.0f}%")
+
+    if not pending:
+        st.error("All tracked Structural and Execution triggers are currently flipped.")
+    else:
+        df_p = pd.DataFrame(pending)[["group", "name", "current", "target", "points"]]
+        df_p.columns = ["Bucket", "Pending Trigger", "Live Reading", "Flip Threshold", "Weight (+pts)"]
+        df_p = df_p.sort_values(["Bucket", "Weight (+pts)"], ascending=[True, False])
+        st.dataframe(df_p, use_container_width=True, hide_index=True)
+
+    with st.expander(f"Already Flipped Triggers ({len(active)} / {len(watchlist)})", expanded=False):
+        if active:
+            df_a = pd.DataFrame(active)[["group", "name", "current", "target", "points"]]
+            df_a.columns = ["Bucket", "Active Trigger", "Live Reading", "Flip Threshold", "Weight (+pts)"]
+            df_a = df_a.sort_values(["Bucket", "Weight (+pts)"], ascending=[True, False])
+            st.dataframe(df_a, use_container_width=True, hide_index=True)
+        else:
+            st.caption("No triggers currently flipped.")
 
 
 def plot_hyperscaler_cashflows(agg_df: pd.DataFrame) -> go.Figure:
@@ -1106,14 +1195,14 @@ def plot_signal_history(hist: pd.DataFrame, lookback_days: int) -> go.Figure:
         row_heights=[0.52, 0.25, 0.23],
         specs=[[{"secondary_y": True}], [{}], [{}]],
         subplot_titles=(
-            "v4.1 Signal Strength Over Time (Full Composite vs. Pure Market-Only) & S&P 500",
+            "v4.2 Signal Strength Over Time (Normalized Composite vs. Pure Market-Only) & S&P 500",
             "Pillar 5 Execution & Correlation Gate ('The Spark', 0–20 | Trigger >= 14 | Requires QQQ < 50-DMA)",
             "Phase 2 VIX Climax (0–4) & v3.3 Market Bottom Proxy (0–2)",
         ),
     )
 
     fig.add_trace(
-        go.Scatter(x=df.index, y=df["v41_Total"], name="v4.1 Composite (0–100)", line=dict(color="#EF553B", width=2.3)),
+        go.Scatter(x=df.index, y=df["v41_Total"], name="v4.2 Composite (0–100)", line=dict(color="#EF553B", width=2.3)),
         row=1, col=1, secondary_y=False,
     )
     fig.add_trace(
@@ -1121,15 +1210,15 @@ def plot_signal_history(hist: pd.DataFrame, lookback_days: int) -> go.Figure:
         row=1, col=1, secondary_y=False,
     )
     fig.add_trace(
-        go.Scatter(x=df.index, y=df["Structural_80"], name="Structural (0–80)", line=dict(color="#AB63FA", width=1.4), opacity=0.75),
+        go.Scatter(x=df.index, y=df["Structural_80"], name="Structural (Scaled 0–80)", line=dict(color="#AB63FA", width=1.4), opacity=0.75),
         row=1, col=1, secondary_y=False,
     )
     fig.add_trace(
         go.Scatter(x=df.index, y=df["SPX"], name="S&P 500 (Right)", line=dict(color="#636EFA", width=1.8), opacity=0.85),
         row=1, col=1, secondary_y=True,
     )
-    fig.add_hline(y=79, line_dash="dash", line_color="#EF553B", row=1, col=1, annotation_text="Trigger Zone (79+)")
-    fig.add_hline(y=65, line_dash="dot", line_color="#FECB52", row=1, col=1, annotation_text="Armed (65)")
+    fig.add_hline(y=73.2, line_dash="dash", line_color="#EF553B", row=1, col=1, annotation_text="Trigger Zone (73.2+)")
+    fig.add_hline(y=59.6, line_dash="dot", line_color="#FECB52", row=1, col=1, annotation_text="Armed (59.6)")
 
     trig_mask = df["Trigger_Active"]
     if trig_mask.any():
@@ -1254,36 +1343,42 @@ def plot_credit_plumbing(closes: pd.DataFrame, fred: dict[str, pd.Series], lookb
         ),
         specs=[[{}, {}], [{"secondary_y": True}, {"secondary_y": True}]],
     )
-    sl = slice(-lookback_days, None)
+    cutoff = pd.Timestamp.today().normalize() - pd.Timedelta(days=int(lookback_days * 365 / 252))
 
     hy = fred.get("BAMLH0A0HYM2", pd.Series(dtype=float)) * 100
     bb = fred.get("BAMLH0A1HYBB", pd.Series(dtype=float)) * 100
     if not hy.empty:
-        fig.add_trace(go.Scatter(x=hy.index[sl], y=hy.iloc[sl], name="HY OAS (bps)", line=dict(color="#EF553B", width=2)), row=1, col=1)
+        hy_w = hy.loc[cutoff:]
+        fig.add_trace(go.Scatter(x=hy_w.index, y=hy_w, name="HY OAS (bps)", line=dict(color="#EF553B", width=2)), row=1, col=1)
     if not bb.empty:
-        fig.add_trace(go.Scatter(x=bb.index[sl], y=bb.iloc[sl], name="BB OAS (bps)", line=dict(color="#FFA15A", width=1.8)), row=1, col=1)
+        bb_w = bb.loc[cutoff:]
+        fig.add_trace(go.Scatter(x=bb_w.index, y=bb_w, name="BB OAS (bps)", line=dict(color="#FFA15A", width=1.8)), row=1, col=1)
         fig.add_hline(y=200, line_dash="dash", line_color="#FECB52", row=1, col=1, annotation_text="BB 200bps Ref")
 
     if "BIZD" in closes:
         bizd = closes["BIZD"].dropna()
-        fig.add_trace(go.Scatter(x=bizd.index[sl], y=bizd.iloc[sl], name="BIZD", line=dict(color="#636EFA", width=2)), row=1, col=2)
-        fig.add_trace(go.Scatter(x=bizd.index[sl], y=bizd.rolling(50).mean().iloc[sl], name="BIZD 50-DMA", line=dict(color="#EF553B", dash="dash", width=1.5)), row=1, col=2)
+        bizd_w = bizd.loc[cutoff:]
+        bizd_50_w = bizd.rolling(50).mean().loc[cutoff:]
+        fig.add_trace(go.Scatter(x=bizd_w.index, y=bizd_w, name="BIZD", line=dict(color="#636EFA", width=2)), row=1, col=2)
+        fig.add_trace(go.Scatter(x=bizd_50_w.index, y=bizd_50_w, name="BIZD 50-DMA", line=dict(color="#EF553B", dash="dash", width=1.5)), row=1, col=2)
 
     tips = fred.get("DFII10", pd.Series(dtype=float))
     curve = fred.get("T10Y2Y", pd.Series(dtype=float))
     if not tips.empty:
-        fig.add_trace(go.Scatter(x=tips.index[sl], y=tips.iloc[sl], name="10Y Real Yield (%)", line=dict(color="#AB63FA", width=2)), row=2, col=1, secondary_y=False)
+        tips_w = tips.loc[cutoff:]
+        fig.add_trace(go.Scatter(x=tips_w.index, y=tips_w, name="10Y Real Yield (%)", line=dict(color="#AB63FA", width=2)), row=2, col=1, secondary_y=False)
         fig.add_hline(y=2.0, line_dash="dot", line_color="#EF553B", row=2, col=1)
     if not curve.empty:
-        fig.add_trace(go.Scatter(x=curve.index[sl], y=curve.iloc[sl], name="10Y-2Y Spread (%)", line=dict(color="#00CC96", width=1.6)), row=2, col=1, secondary_y=True)
+        curve_w = curve.loc[cutoff:]
+        fig.add_trace(go.Scatter(x=curve_w.index, y=curve_w, name="10Y-2Y Spread (%)", line=dict(color="#00CC96", width=1.6)), row=2, col=1, secondary_y=True)
 
     if "BTC-USD" in closes:
-        btc = closes["BTC-USD"].dropna()
-        fig.add_trace(go.Scatter(x=btc.index[sl], y=btc.iloc[sl], name="BTC-USD", line=dict(color="#FFA15A", width=2)), row=2, col=2, secondary_y=False)
+        btc_w = closes["BTC-USD"].dropna().loc[cutoff:]
+        fig.add_trace(go.Scatter(x=btc_w.index, y=btc_w, name="BTC-USD", line=dict(color="#FFA15A", width=2)), row=2, col=2, secondary_y=False)
         fig.add_hline(y=70000, line_dash="dash", line_color="#EF553B", row=2, col=2)
     if "^GSPC" in closes and "GLD" in closes:
-        spx_gld = (closes["^GSPC"] / closes["GLD"]).dropna()
-        fig.add_trace(go.Scatter(x=spx_gld.index[sl], y=spx_gld.iloc[sl], name="SPX / GLD (Real)", line=dict(color="#FECB52", width=1.6)), row=2, col=2, secondary_y=True)
+        spx_gld_w = (closes["^GSPC"] / closes["GLD"]).dropna().loc[cutoff:]
+        fig.add_trace(go.Scatter(x=spx_gld_w.index, y=spx_gld_w, name="SPX / GLD (Real)", line=dict(color="#FECB52", width=1.6)), row=2, col=2, secondary_y=True)
 
     fig.update_layout(height=620, hovermode="x unified", margin=dict(l=20, r=20, t=40, b=20), paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
     return fig
@@ -1393,7 +1488,7 @@ def plot_monopoly_stopwatch(months_since_ocf50: int, months_since_fcf_neg: int) 
 
 def render_capex_cycle_tab() -> None:
     """Drop-in renderer for the Global Capex Bust Cycle Framework tab."""
-    st.title("Global Capex Bust Cycle Framework (v4.1 / v3.3)")
+    st.title("Global Capex Bust Cycle Framework (v4.2 / v3.3)")
     st.caption(
         "Audited 17-Cluster Historical Dataset (41+ Cases, 1825–2023) • "
         "Automated Pillar 1 Hyperscaler Filings • Epicenter AND Gate • Scale-Invariant Credit Stress"
@@ -1404,7 +1499,7 @@ def render_capex_cycle_tab() -> None:
         view = st.radio(
             "Section",
             [
-                "Live Signals (v4.1 / VIX / v3.3)",
+                "Live Signals (v4.2 / VIX / v3.3)",
                 "Interactive Market & Global Canaries",
                 "Historical Dataset & Stopwatch",
                 "Methodology, 7 Overrides & Audit",
@@ -1417,7 +1512,7 @@ def render_capex_cycle_tab() -> None:
         lookback_label = st.selectbox(
             "Chart Lookback",
             ["6M (126d)", "1Y (252d)", "2Y (504d)", "3Y (756d)"],
-            index=2,  # Default to 2Y so April 2025, March 2026, and Q4 2026 are all visible
+            index=2,
             label_visibility="collapsed",
             key="capex_lookback",
         )
@@ -1458,29 +1553,29 @@ def render_capex_cycle_tab() -> None:
     ):
         mc1, mc2, mc3 = st.columns(3)
         with mc1:
-            st.markdown("**v4.1 Structural & Plumbing**")
+            st.markdown("**v4.2 Structural & Qualitative Overlay**")
             auto_pillar1 = st.toggle(
                 "Auto-Drive Pillar 1 CapEx/FCF from SEC/YF Quarterly Filings",
                 value=hyperscalers["loaded"],
                 key="capex_m_autop1",
             )
-            top_decile_val = st.checkbox("Top-Decile CAPE / Normalized EBIT (10 pts)", value=True, key="capex_m_val")
+            top_decile_val = st.checkbox("Qualitative: Top-Decile CAPE / Normalized EBIT (10 pts)", value=True, key="capex_m_val")
             capex_gt_50_ocf_manual = st.checkbox("Manual Fallback: CapEx >= 50% OCF (7 pts)", value=True, disabled=auto_pillar1, key="capex_m_ocf50")
             fcf_neg_manual = st.checkbox("Manual Fallback: Aggregate FCF < 0 / 3+ Neg (8 pts)", value=True, disabled=auto_pillar1, key="capex_m_fcfneg")
-            force_breadth_div = st.checkbox("Confirm 60d+ RSP/SPY Structural Divergence (8 pts)", value=True, key="capex_m_bdiv")
-            circular_financing = st.checkbox("Circular Vendor Financing >=1.5x Rev (5 pts)", value=True, key="capex_m_circ")
-            off_bs_spvs = st.checkbox("Off-Balance-Sheet SPVs / Leases Active (5 pts)", value=True, key="capex_m_spv")
-            customer_conc_ipo = st.checkbox("Top-5 Customer Conc >50% / Mega-IPO Drain (5 pts)", value=True, key="capex_m_conc")
-            priv_credit_gates_par = st.checkbox("Private Credit 5% Gates / >7% Bonds <80c (4 pts)", value=True, key="capex_m_gates")
+            force_breadth_div = st.checkbox("Override: Force RSP/SPY Structural Divergence (8 pts)", value=False, key="capex_m_bdiv")
+            circular_financing = st.checkbox("Qualitative: Circular Vendor Financing >=1.5x Rev (5 pts)", value=True, key="capex_m_circ")
+            off_bs_spvs = st.checkbox("Qualitative: Off-Balance-Sheet SPVs / Leases Active (5 pts)", value=True, key="capex_m_spv")
+            customer_conc_ipo = st.checkbox("Qualitative: Top-5 Customer Conc >50% / Mega-IPO Drain (5 pts)", value=True, key="capex_m_conc")
+            priv_credit_gates_par = st.checkbox("Qualitative: Private Credit 5% Gates / >7% Bonds <80c (4 pts)", value=True, key="capex_m_gates")
         with mc2:
             st.markdown("**Pillar 5 Correlation & VIX Climax (Auto-Seeded from Cboe)**")
-            failed_right_shoulder = st.checkbox("Failed Right-Shoulder Bounce on Weak Vol", value=True, key="capex_m_rs")
+            failed_right_shoulder = st.checkbox("Override: Force Failed Right-Shoulder Bounce (6 pts)", value=False, key="capex_m_rs")
             cor1m = st.slider("Cboe 1M Implied Correlation (COR1M)", 5.0, 95.0, default_cor1m, 0.5, key="capex_m_cor1m")
             dspx_peaking = st.checkbox("Dispersion (DSPX) Peaking / Rolling Over", value=default_dspx_peaking, key="capex_m_dspx")
             skew_pctile = st.slider("SPX 1M Skew 1Y Percentile", 0, 100, default_skew_pctile, 1, key="capex_m_skew")
             vix_intraday_drop_12 = st.checkbox("Intraday VIX Dropped >=12% Off Morning High", value=False, key="capex_m_vix12")
             fed_verbal_intervention = st.checkbox("Fed / Treasury Emergency Liquidity Talk", value=False, key="capex_m_fedverb")
-            st.markdown("**v4.1 Falsification / Reset Tripwires**")
+            st.markdown("**v4.2 Falsification / Reset Tripwires**")
             preemptive_bazooka = st.checkbox("Pre-Emptive SLR / QE Bazooka (<15% off highs)", value=False, key="capex_m_bazooka")
             organic_ai_rev_catchup = st.checkbox("Organic Non-Circular AI Rev > +35% YoY + Rising ROIC", value=False, key="capex_m_airev")
         with mc3:
@@ -1528,9 +1623,9 @@ def render_capex_cycle_tab() -> None:
     state = res["cycle_state"]
 
     # =======================================================================
-    # VIEW 1: LIVE SIGNAL COMMAND CENTER + PILLAR 1 TRACKER + HISTORY
+    # VIEW 1: LIVE SIGNAL COMMAND CENTER + WATCH LIST + PILLAR 1 + HISTORY
     # =======================================================================
-    if view == "Live Signals (v4.1 / VIX / v3.3)":
+    if view == "Live Signals (v4.2 / VIX / v3.3)":
         if state.startswith("CLEANSED"):
             st.success(f"**CYCLE STATE: {state}.** All 4 v3.3 Bottom Pillars / Path C override met. Deploy Act III allocation playbook.")
         elif state.startswith("ACT II"):
@@ -1539,19 +1634,19 @@ def render_capex_cycle_tab() -> None:
             st.info(f"**CYCLE STATE: {state}.** Cut tactical short exposure 50%–75% until a fresh structural/epicenter breakdown occurs.")
         elif state.startswith("BUST ACTIVE"):
             st.error(
-                f"**CYCLE STATE: {state}** (Structural {v41['structural']}/80 + Execution {v41['execution']}/20; "
+                f"**CYCLE STATE: {state}** (Quant Structural {v41['structural']}/51 + Execution {v41['execution']}/20; "
                 f"Epicenter QQQ < 50-DMA Confirmed). Use IV Matrix below for tactical entry—never chase Day-1 panic holes."
             )
         elif state.startswith("ARMED"):
             st.warning(
-                f"**CYCLE STATE: {state}** (Structural {v41['structural']}/80 Armed; Execution {v41['execution']}/20). "
+                f"**CYCLE STATE: {state}** (Quant Structural {v41['structural']}/51 Armed; Execution {v41['execution']}/20). "
                 f"Macro regime stays Bearish/Distribution—hold T-Bills and wait for tactical bounce rejection below resistance."
             )
         else:
-            st.info(f"**CYCLE STATE: {state}.** Structural fragility below Terminal Zone (<65/80).")
+            st.info(f"**CYCLE STATE: {state}.** Quant structural fragility below Armed Zone (<38/51).")
 
         k1, k2, k3, k4, k5 = st.columns(5)
-        k1.metric("v4.1 Composite", f"{v41['total']} / 71", f"Struct {v41['structural']}/51 | Exec {v41['execution']}/20")
+        k1.metric("v4.2 Quant Composite", f"{v41['total']} / 71", f"Struct {v41['structural']}/51 | Exec {v41['execution']}/20")
         k2.metric("Phase 2 VIX Climax", f"{vc['count']} / 4 Pillars", f"VIX: {fmt_val(live['vix'])}")
         k3.metric("v3.3 Bottom Model", f"{bot['count']} / 4 Pillars", "0/4 = Do Not Catch Knife")
         k4.metric("SPX / QQQ vs. 200d", fmt_val(live["spx"], "{:,.1f}"), f"QQQ<50d: {live['epi_below_50']} | <200d: {live['epi_below_200']}")
@@ -1585,6 +1680,10 @@ def render_capex_cycle_tab() -> None:
                 f"BIZD > 50-DMA (`{'YES' if live['bizd_above_50'] else 'NO'}`) • "
                 f"Epicenter QQQ < 50-DMA (`{'YES' if live['epi_below_50'] else 'NO'}`)"
             )
+
+        # --- TRIGGER WATCH LIST ---
+        st.divider()
+        render_trigger_watchlist(res)
 
         # --- AUTOMATED PILLAR 1 HYPERSCALER CASH-FLOW TRACKER ---
         st.divider()
@@ -1627,7 +1726,7 @@ def render_capex_cycle_tab() -> None:
                 st.download_button(
                     "Export History CSV",
                     data=hist_df.to_csv().encode("utf-8"),
-                    file_name="capex_v41_signal_history.csv",
+                    file_name="capex_v42_signal_history.csv",
                     mime="text/csv",
                     key="capex_hist_csv",
                     use_container_width=True,
@@ -1636,7 +1735,7 @@ def render_capex_cycle_tab() -> None:
         if not hist_df.empty:
             st.caption(
                 "Split Monopoly Stopwatch (7 pts CapEx>50% OCF + 8 pts FCF<0 w/ 45d filing lag) + Epicenter QQQ<50-DMA AND gate + "
-                "3Y relative credit percentiles. Red bands mark active Bust Regimes (Structural >= 65 AND Execution >= 14)."
+                "3Y relative credit percentiles. Red bands mark active Bust Regimes (Quant Structural >= 38/51 AND Execution >= 14/20)."
             )
             st.plotly_chart(plot_signal_history(hist_df, lookback_days), use_container_width=True)
         else:
@@ -1646,16 +1745,16 @@ def render_capex_cycle_tab() -> None:
         st.divider()
         sc1, sc2 = st.columns(2)
         with sc1:
-            st.subheader("v4.1 Peak Timing Breakdown")
+            st.subheader("v4.2 Peak Timing Breakdown")
             v41_df = pd.DataFrame(
                 [
-                    {"Pillar": "1. Valuation & Automated CapEx/FCF", "Score": f"{v41['p1']} / 25", "Live Reading / Input": f"Val>=90%: {manual_inputs['top_decile_val']} | {live['p1_source']}"},
-                    {"Pillar": "2. Upstream Canaries & Margin Breadth", "Score": f"{v41['p2']} / 20", "Live Reading / Input": f"{live['canaries_broken']}/4 Asian/EU Canaries broken | RSP/SPY Div: {live['rsp_spy_div_60d'] or manual_inputs['force_breadth_div']}"},
-                    {"Pillar": "3. Shadow Financing, SPVs & Conc.", "Score": f"{v41['p3']} / 15", "Live Reading / Input": "Circular Fin / SPVs / Top-5 Customer & Mega-IPO Drain"},
-                    {"Pillar": "4. Scale-Invariant Credit & Real Rates", "Score": f"{v41['p4']} / 20", "Live Reading / Input": f"10Y Real: {fmt_val(live['tips10'], '{:.2f}', '%')} | BB {fmt_val(live['bb_pctile'], '{:.0f}', '%ile')} | HY {fmt_val(live['hy_pctile'], '{:.0f}', '%ile')} | BIZD<50d: {not live['bizd_above_50']}"},
+                    {"Pillar": "1. Automated CapEx/FCF (Quant)", "Score": f"{v41['p1']} / 15", "Live Reading / Input": live["p1_source"]},
+                    {"Pillar": "2. Upstream Canaries & Margin Breadth (Quant)", "Score": f"{v41['p2']} / 20", "Live Reading / Input": f"{live['canaries_broken']}/4 Asian/EU Canaries broken | RSP/SPY Div: {live['rsp_spy_div_60d'] or manual_inputs['force_breadth_div']}"},
+                    {"Pillar": "4. Scale-Invariant Credit & Real Rates (Quant)", "Score": f"{v41['p4']} / 16", "Live Reading / Input": f"10Y Real: {fmt_val(live['tips10'], '{:.2f}', '%')} | BB {fmt_val(live['bb_pctile'], '{:.0f}', '%ile')} | HY {fmt_val(live['hy_pctile'], '{:.0f}', '%ile')} | BIZD<50d: {not live['bizd_above_50']}"},
                     {"Pillar": "5A. Execution: SPX + Epicenter AND Break", "Score": f"{v41['p5_trend']} / 8", "Live Reading / Input": f"SPX: {fmt_val(live['spx'], '{:,.0f}')} (50d: {fmt_val(live['spx_50'], '{:,.0f}')}) | QQQ<50d: {live['epi_below_50']} | QQQ<200d: {live['epi_below_200']}"},
-                    {"Pillar": "5B. Execution: Failed Right Shoulder", "Score": f"{v41['p5_right_shoulder']} / 6", "Live Reading / Input": f"SPX < 20-DMA ({fmt_val(live['spx_20'], '{:,.0f}')}) & QQQ < 50-DMA & Weak Bounce: {manual_inputs['failed_right_shoulder']}"},
+                    {"Pillar": "5B. Execution: Failed Right Shoulder", "Score": f"{v41['p5_right_shoulder']} / 6", "Live Reading / Input": f"SPX < 20-DMA ({fmt_val(live['spx_20'], '{:,.0f}')}) & QQQ < 50-DMA | Auto/Override"},
                     {"Pillar": "5C. Execution: Correlation Confirm", "Score": f"{v41['p5_corr']} / 6", "Live Reading / Input": f"COR1M: {cor1m:.1f} (>=25) | DSPX Peaking: {dspx_peaking} | Skew: {skew_pctile}th %ile"},
+                    {"Pillar": "Qualitative Conviction Overlay (Decoupled)", "Score": f"{v41['qual_overlay']} / 29", "Live Reading / Input": f"Val>=90%: {manual_inputs['top_decile_val']} | P3 Shadow: {v41['p3']}/15 | Priv Credit: {manual_inputs['priv_credit_gates_par']}"},
                 ]
             )
             st.dataframe(v41_df, use_container_width=True, hide_index=True)
@@ -1792,7 +1891,7 @@ def render_capex_cycle_tab() -> None:
             [
                 {
                     "Phase": "Act I: Distribution -> Panic (Market Peak -> VIX Peak)",
-                    "Active Trigger": "v4.1 Structural >= 65/80 AND Pillar 5 >= 14/20 (Epicenter QQQ < 50-DMA required)",
+                    "Active Trigger": "v4.2 Quant Structural >= 38/51 AND Pillar 5 >= 14/20 (Epicenter QQQ < 50-DMA required)",
                     "Core Positioning": "3M T-Bills (SGOV/BIL) while hikes priced -> 2Y Notes (SHY/VGSH) on pause. Ban unhedged TLT/ZROZ. Buy 150–180 DTE 2nd-derivative put spreads (ETN, cooling) on low-IV bounce rejections.",
                 },
                 {
@@ -1822,11 +1921,11 @@ def render_capex_cycle_tab() -> None:
         with st.expander("Forensic Audit Summary & Methodological Guardrails", expanded=True):
             st.markdown(
                 """
-                * **Objective Pillar 1 Precision:** Backtesting 1996–2023 proved market technicals alone hit 89%–100% on non-crash shakeouts (1998, Q4 2018). Automating Big-5 hyperscaler `CapEx/OCF` & `FCF` from quarterly statements removes subjectivity from the engine's decisive filter.
-                * **Epicenter-Must-Break Invariant (`AND`, Not `OR`):** Requiring the bubble leader (`QQQ < 50-DMA`) to break alongside broad indices prevents premature triggers during unbroken melt-ups (e.g., Sept 1999).
-                * **Scale-Invariant Relative Stress:** Credit widening/narrowing uses rolling multi-year percentiles instead of fixed 2008-era basis-point walls so triggers travel cleanly across regimes.
-                * **Pseudo-Replication Control:** 22 of the original 41 cases (54%) stem from 3 synchronized global shocks (1997 Asia, 2000 Dot-Com, 2008 GFC). Evaluate statistical confidence across **17 independent macro clusters**.
-                * **Closed-Loop Deactivation:** Structural fragility steps down automatically when aggregate `CapEx/OCF` heals (`Path A`), valuations clear (`Path B`), or sovereign liquidity turns real rates negative (`Path C`).
+- **Objective Pillar 1 Precision:** Backtesting 1996–2023 proved market technicals alone hit 89%–100% on non-crash shakeouts (1998, Q4 2018). Automating Big-5 hyperscaler `CapEx/OCF` & `FCF` from quarterly statements removes subjectivity from the engine's decisive filter.
+- **Epicenter-Must-Break Invariant (`AND`, Not `OR`):** Requiring the bubble leader (`QQQ < 50-DMA`) to break alongside broad indices prevents premature triggers during unbroken melt-ups (e.g., Sept 1999).
+- **Scale-Invariant Relative Stress:** Credit widening/narrowing uses rolling multi-year percentiles instead of fixed 2008-era basis-point walls so triggers travel cleanly across regimes.
+- **Pseudo-Replication Control:** 22 of the original 41 cases (54%) stem from 3 synchronized global shocks (1997 Asia, 2000 Dot-Com, 2008 GFC). Evaluate statistical confidence across **17 independent macro clusters**.
+- **Closed-Loop Deactivation:** Structural fragility steps down automatically when aggregate `CapEx/OCF` heals (`Path A`), valuations clear (`Path B`), or sovereign liquidity turns real rates negative (`Path C`).
                 """
             )
 
@@ -1836,9 +1935,12 @@ def render_capex_cycle_tab() -> None:
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
-    st.set_page_config(
-        page_title="Global Capex Bust Cycle Framework (v4.1 / v3.3)",
-        layout="wide",
-        initial_sidebar_state="collapsed",
-    )
+    try:
+        st.set_page_config(
+            page_title="Global Capex Bust Cycle Framework (v4.2 / v3.3)",
+            layout="wide",
+            initial_sidebar_state="collapsed",
+        )
+    except Exception:
+        pass
     render_capex_cycle_tab()
