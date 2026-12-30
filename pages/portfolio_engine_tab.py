@@ -482,7 +482,10 @@ def run_portfolio_engine(
     live_q_state = int(q_state_eod[-1])
     live_e_q = 0.50 if live_q_state == -2 else (1.0 if live_q_state != 0 else 0.0)
     live_raw = np.array([bw[0] * live_e_q, bw[1] * live_e_g, bw[2] * live_e_z, bw[3] * 1.0])
-    live_W = recycle_weights_row(live_raw, recycle_pct, cap_arr)
+    live_caps = cap_arr.copy()
+    if live_q_state == -2:
+        live_caps[0] = 0.25
+    live_W = recycle_weights_row(live_raw, recycle_pct, live_caps)
     live_cash = max(0.0, 1.0 - live_W.sum())
 
     ticker_weights = {
