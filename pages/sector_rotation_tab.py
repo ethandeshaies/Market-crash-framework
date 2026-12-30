@@ -255,7 +255,7 @@ def render_sector_rotation_tab():
     else:
         active_close = close
 
-flow_df, ret_df, headers, drop_labels = aggregate_timeframe(active_dvol, active_close, tf, last_dt)
+    flow_df, ret_df, headers, drop_labels = aggregate_timeframe(active_dvol, active_close, tf, last_dt)
     max_idx = len(flow_df) - 1
     idx_key = f"rot_idx_{tf}"
 
@@ -290,7 +290,6 @@ flow_df, ret_df, headers, drop_labels = aggregate_timeframe(active_dvol, active_
         label_visibility="collapsed",
     )
 
-    row_flow = flow_df.iloc[idx]
     row_flow = flow_df.iloc[idx]
     fig = build_rotation_sankey(row_flow)
     st.plotly_chart(fig, use_container_width=True)
