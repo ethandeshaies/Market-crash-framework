@@ -232,3 +232,4 @@ def render_century_backtest():
     for title, s_dt, e_dt in eras:
         st.markdown(f"**{title}**")
         st.dataframe(_era_metrics(df_ret.loc[s_dt:e_dt], rf_s.loc[s_dt:e_dt]), use_container_width=True, hide_index=True)
+render_century_backtest()
