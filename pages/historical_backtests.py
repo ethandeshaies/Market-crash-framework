@@ -242,7 +242,7 @@ def build_spliced_proxies(closes: pd.DataFrame, fred: dict[str, pd.Series]) -> d
 
 
 # ---------------------------------------------------------------------------
-# 3. REGIME BACKTEST EVALUATOR (UPGRADED v4.1 / v3.3 LOGIC)
+# 3. REGIME BACKTEST EVALUATOR (UPGRADED v4.2 / v3.3 LOGIC)
 # ---------------------------------------------------------------------------
 
 def run_regime_backtest(
@@ -253,7 +253,8 @@ def run_regime_backtest(
     enforce_epi_and: bool = True,
 ) -> pd.DataFrame:
     idx = proxies["idx"]
-    warm_start = pd.Timestamp(cfg["start"]) - pd.Timedelta(days=450)
+    # 1150 calendar days (~790 trading days) ensures full 3Y (756d) warmup before cfg["start"]
+    warm_start = pd.Timestamp(cfg["start"]) - pd.Timedelta(days=1150)
     end_dt = pd.Timestamp(cfg["end"]) if cfg["end"] else idx[-1]
     sub_idx = idx[(idx >= warm_start) & (idx <= end_dt)]
     if sub_idx.empty:
@@ -284,25 +285,22 @@ def run_regime_backtest(
     epi_50 = s_epi.rolling(50).mean()
     epi_200 = s_epi.rolling(200).mean()
 
-    # Pillar 1 & 3 + Private Credit Schedule
+    # Pillar 1 Automated Cash-Flow Schedule ONLY (0–15 pts; qualitative 29 pts decoupled)
     fd = cfg["fund_dates"]
-    p1 = pd.Series(0.0, index=sub_idx)
-    p3 = pd.Series(0.0, index=sub_idx)
-    p4_priv = pd.Series(0.0, index=sub_idx)
+    ocf_pts = pd.Series(0.0, index=sub_idx)
+    fcf_pts = pd.Series(0.0, index=sub_idx)
     if use_fundamental_schedule:
-        if fd["val_10"]:
-            p1 += np.where(sub_idx >= pd.Timestamp(fd["val_10"]), 10.0, 0.0)
         if fd["capex_ocf_7"]:
-            p1 += np.where(sub_idx >= pd.Timestamp(fd["capex_ocf_7"]), 7.0, 0.0)
+            ocf_pts = pd.Series(np.where(sub_idx >= pd.Timestamp(fd["capex_ocf_7"]), 7.0, 0.0), index=sub_idx)
         if fd["fcf_neg_8"]:
-            p1 += np.where(sub_idx >= pd.Timestamp(fd["fcf_neg_8"]), 8.0, 0.0)
-        if fd["shadow_15"]:
-            p3 += np.where(sub_idx >= pd.Timestamp(fd["shadow_15"]), 15.0, 0.0)
-        if fd["priv_credit_4"]:
-            p4_priv += np.where(sub_idx >= pd.Timestamp(fd["priv_credit_4"]), 4.0, 0.0)
+            fcf_pts = pd.Series(np.where(sub_idx >= pd.Timestamp(fd["fcf_neg_8"]), 8.0, 0.0), index=sub_idx)
+    p1_quant = ocf_pts + fcf_pts
+    fcf_active = fcf_pts > 0.0
 
-    # Pillar 2: Breadth Divergence & Global Canaries (20 pts)
-    br_div = (s_br < s_br.rolling(63).max() * 0.99) | (s_br < s_br.rolling(200).mean())
+    # Pillar 2: Tighter Breadth Divergence & Global Canaries (0–20 pts)
+    br_div = (
+        (s_br <= s_br.rolling(63).max() * 0.97) & (s_br < s_br.rolling(50).mean())
+    ) | (s_br < s_br.rolling(200).mean())
     p2_br = br_div.fillna(False).astype(float) * 8.0
 
     canaries_broken = pd.Series(0.0, index=sub_idx)
@@ -314,20 +312,19 @@ def run_regime_backtest(
             canaries_broken += ((cs < cs_200) | (cs_dd <= -8.0)).fillna(False).astype(float)
     p2 = p2_br + (canaries_broken * 3.0).clip(upper=12.0)
 
-    # Pillar 4: Scale-Invariant Credit & Cost of Capital (16 Market + 4 Schedule)
+    # Pillar 4: True 3Y (756d) Credit & Cost of Capital (0–16 pts)
     real10_2y_low = s_real10.rolling(504, min_periods=60).min()
     p4_real = ((s_real10 >= 2.0) | ((s_real10 - real10_2y_low) >= 1.25)).fillna(False).astype(float) * 6.0
     p4_shdw = s_shdw.astype(float) * 4.0
 
-    baa_pct = s_baa.rolling(504, min_periods=60).rank(pct=True) * 100.0
+    baa_pct = s_baa.rolling(756, min_periods=60).rank(pct=True) * 100.0
     p4_baa = (baa_pct >= 75.0).fillna(False).astype(float) * 3.0
     p4_liq = (s_fund | (s_nfci > (s_nfci.rolling(252, min_periods=40).min() + 0.15))).fillna(False).astype(float) * 3.0
 
     p4_mkt = p4_real + p4_shdw + p4_baa + p4_liq
-    p4 = p4_mkt + p4_priv
-    structural = p1 + p2 + p3 + p4
+    structural = p1_quant + p2 + p4_mkt  # 0–51 pts (Armed >= 38 + FCF Exhaustion)
 
-    # Pillar 5: Execution & Correlation Gate (20 pts)
+    # Pillar 5: Execution & Correlation Gate (0–20 pts)
     spx_blw_50 = (s_spx < spx_50).fillna(False)
     spx_blw_200 = (s_spx < spx_200).fillna(False)
     epi_blw_50 = (s_epi < epi_50).fillna(False)
@@ -362,18 +359,24 @@ def run_regime_backtest(
     reset_gate = ((s_spx > spx_50).rolling(5).sum() == 5) & (~s_shdw)
 
     execution = pd.Series(np.where(reset_gate.fillna(False), 0.0, p5_trend + p5_rs + p5_corr), index=sub_idx)
-    v41_total = structural + execution
+    v42_total = structural + execution  # 0–71 pts
     mkt_only_100 = ((p2 + p4_mkt + execution) / 56.0) * 100.0
-    trigger_active = (structural >= 65.0) & (execution >= 14.0) & (~reset_gate.fillna(False)) & (~anti_blowoff.fillna(False))
+    trigger_active = (
+        (structural >= 38.0)
+        & fcf_active
+        & (execution >= 14.0)
+        & (~reset_gate.fillna(False))
+        & (~anti_blowoff.fillna(False))
+    )
 
-    # Phase 2 VIX Climax Proxy (0-3)
+    # Phase 2 VIX Climax Proxy (0–3)
     vix_inv = (s_vix / s_vix3m) > 1.15 if s_vix3m.notna().sum() > 20 else (s_vix > s_vix.rolling(63).mean() * 1.45)
     vc_1 = (s_vix >= 40.0) & vix_inv.fillna(False)
     vc_2 = (s_vix >= 35.0) & (s_vix < s_vix.rolling(10).max() * 0.88)
     vc_3 = (s_corr >= 72.0) | s_fund
     vix_climax = vc_1.astype(int) + vc_2.astype(int) + vc_3.astype(int)
 
-    # v3.3 Scale-Invariant Market Bottom Proxy (0-2)
+    # v3.3 Scale-Invariant Market Bottom Proxy (0–2)
     br_63_hi = s_br >= s_br.rolling(63).max() * 0.998
     baa_1y_pk = s_baa.rolling(252, min_periods=20).max()
     baa_1y_pk_pct = baa_pct.rolling(252, min_periods=20).max()
@@ -386,8 +389,8 @@ def run_regime_backtest(
             "SPX": s_spx,
             "Epicenter": s_epi,
             "VIX": s_vix,
-            "v41_Total": v41_total,
-            "Structural_80": structural,
+            "v41_Total": (v42_total / 71.0) * 100.0,       # Normalized 0–100 for shared chart axis
+            "Structural_80": (structural / 51.0) * 80.0,   # Normalized 0–80 for shared chart axis
             "Execution_20": execution,
             "Market_Only_100": mkt_only_100,
             "Trigger_Active": trigger_active,
@@ -397,60 +400,6 @@ def run_regime_backtest(
         index=sub_idx,
     )
     return out.loc[out.index >= pd.Timestamp(cfg["start"])]
-
-
-def compute_regime_stats(name: str, df: pd.DataFrame, cfg: dict) -> dict:
-    trigs = df[df["Trigger_Active"]]
-    peak_dt = pd.Timestamp(cfg["peak"]) if cfg["peak"] else None
-    trough_dt = pd.Timestamp(cfg["trough"]) if cfg["trough"] else None
-
-    if not trigs.empty:
-        first_trig = trigs.index[0]
-        days_vs_peak = int((first_trig - peak_dt).days) if peak_dt is not None else np.nan
-        loc = int(df.index.searchsorted(first_trig))
-
-        def fwd_ret(series: pd.Series, horizon: int) -> float:
-            if loc + horizon < len(series):
-                return float((series.iloc[loc + horizon] / series.iloc[loc] - 1.0) * 100.0)
-            return np.nan
-
-        mae_63 = float((df["SPX"].iloc[loc : min(len(df), loc + 63)].max() / df["SPX"].iloc[loc] - 1.0) * 100.0)
-        spx_21 = fwd_ret(df["SPX"], 21)
-        spx_63 = fwd_ret(df["SPX"], 63)
-        spx_126 = fwd_ret(df["SPX"], 126)
-        epi_126 = fwd_ret(df["Epicenter"], 126)
-        first_trig_str = first_trig.strftime("%Y-%m-%d")
-        vix_at_trig = float(df["VIX"].iloc[loc])
-    else:
-        first_trig_str, days_vs_peak, vix_at_trig = "NO TRIGGER", np.nan, np.nan
-        spx_21 = spx_63 = spx_126 = epi_126 = mae_63 = np.nan
-
-    vc_str = "None"
-    if peak_dt is not None:
-        post_peak = df.loc[df.index >= peak_dt]
-        vc_hits = post_peak[post_peak["VIX_Climax_3"] >= 2]
-        if not vc_hits.empty:
-            vc_dt = vc_hits.index[0]
-            if trough_dt is not None:
-                vc_str = f"{vc_dt.strftime('%Y-%m-%d')} ({(vc_dt - trough_dt).days:+d}d vs low)"
-            else:
-                vc_str = vc_dt.strftime("%Y-%m-%d")
-
-    return {
-        "Regime": name,
-        "Type": "Control" if cfg["is_control"] else "Capex Bust",
-        "Epicenter": cfg["epicenter"],
-        "1st Trigger": first_trig_str,
-        "vs. Peak (d)": days_vs_peak,
-        "VIX @ Trig": round(vix_at_trig, 1) if pd.notna(vix_at_trig) else np.nan,
-        "SPX +21d%": round(spx_21, 1) if pd.notna(spx_21) else np.nan,
-        "SPX +63d%": round(spx_63, 1) if pd.notna(spx_63) else np.nan,
-        "SPX +126d%": round(spx_126, 1) if pd.notna(spx_126) else np.nan,
-        "Epi +126d%": round(epi_126, 1) if pd.notna(epi_126) else np.nan,
-        "63d Squeeze MAE%": round(mae_63, 1) if pd.notna(mae_63) else np.nan,
-        "VIX Climax": vc_str,
-        "Peak Mkt-Only%": round(float(df["Market_Only_100"].max()), 1) if not df.empty else np.nan,
-    }
 
 
 # ---------------------------------------------------------------------------
