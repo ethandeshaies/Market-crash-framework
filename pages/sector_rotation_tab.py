@@ -23,6 +23,7 @@ ETF_LABELS = {
     "XLU":  "Utilities XLU",
     "IBB":  "Biotech IBB",
 }
+TBILL_TICKERS = {"SGOV", "BIL"}
 
 
 def _fmt_dollars(val: float) -> str:
@@ -49,15 +50,18 @@ def load_daily_flow_data():
 
     # Daily Chaikin Money Flow Multiplier: [(C - L) - (H - C)] / (H - L) in [-1, 1]
     hl_range = (high - low).replace(0, np.nan)
-    mfm = (((close - low) - (high - close)) / hl_range).clip(-1.0, 1.0).fillna(0.0)
-    signed_dvol = mfm * close * vol
+    mfm_raw = (((close - low) - (high - close)) / hl_range).clip(-1.0, 1.0).fillna(0.0)
 
+    # Demeaned MFM strips out structural Close==High drift (e.g., T-bill daily interest accrual)
+    mfm_demean = (mfm_raw - mfm_raw.rolling(252, min_periods=20).mean()).fillna(0.0)
+
+    dvol_raw = mfm_raw * close * vol
+    dvol_demean = mfm_demean * close * vol
     last_trading_day = close.dropna(how="all").index[-1]
-    return signed_dvol, close, last_trading_day
+    return dvol_raw, dvol_demean, close, last_trading_day
 
 
 def aggregate_timeframe(signed_dvol: pd.DataFrame, close: pd.DataFrame, timeframe: str, last_dt: pd.Timestamp):
-    """Returns (flow_df, ret_df, display_headers, dropdown_labels)."""
     if timeframe == "Week":
         flow = signed_dvol.resample("W-FRI").sum(min_count=1)
         px = close.resample("W-FRI").last()
@@ -98,14 +102,13 @@ def aggregate_timeframe(signed_dvol: pd.DataFrame, close: pd.DataFrame, timefram
         labels = [f"{p.year} ({int(flow.iloc[i].notna().sum())} ETFs)" for i, p in enumerate(flow.index)]
         return flow, ret, headers, labels
 
-    else:  # "3 Years" (rolling 3-calendar-year windows, e.g., 2024–2026)
+    else:  # "3 Years"
         p_idx = signed_dvol.index.to_period("Y")
         yr_flow = signed_dvol.groupby(p_idx).sum(min_count=1)
         yr_px = close.groupby(p_idx).last()
 
         flow = yr_flow.rolling(3, min_periods=1).sum()
         ret = yr_px.pct_change(3, fill_method=None) * 100.0
-        # Keep windows with at least 3 years of history (starts 2001 = 1999–2001)
         valid = (flow.notna().sum(axis=1) >= 4) & (np.arange(len(flow)) >= 2)
         flow, ret = flow.loc[valid], ret.loc[valid]
 
@@ -209,13 +212,12 @@ def build_rotation_sankey(period_series: pd.Series) -> go.Figure:
     )
 
     fig.update_layout(
-        template="plotly_dark",
         height=640,
         margin=dict(l=20, r=20, t=55, b=20),
-        font=dict(size=13, color="#e6edf3"),
+        font=dict(size=13),
         annotations=[
-            dict(text="<b>Money out of</b>", x=0.22, y=1.06, xref="paper", yref="paper", showarrow=False, font=dict(size=14, color="#ff8787")),
-            dict(text="<b>Money into</b>", x=0.78, y=1.06, xref="paper", yref="paper", showarrow=False, font=dict(size=14, color="#69db7c")),
+            dict(text="<b>Money out of</b>", x=0.22, y=1.06, xref="paper", yref="paper", showarrow=False, font=dict(size=14, color="#c92a2a")),
+            dict(text="<b>Money into</b>", x=0.78, y=1.06, xref="paper", yref="paper", showarrow=False, font=dict(size=14, color="#2b8a3e")),
         ],
     )
     return fig
@@ -224,41 +226,66 @@ def build_rotation_sankey(period_series: pd.Series) -> go.Figure:
 def render_sector_rotation_tab():
     st.subheader("Sector & Asset Rotation Flow")
     st.caption(
-        "Proxy based on **Signed Dollar Volume** (Chaikin Money Flow Multiplier × Close × Volume) "
-        "across 17 sector & macro ETFs. Measures buying/selling pressure rather than official issuer creation/redemption units."
+        "Proxy based on **Signed Dollar Volume** (Chaikin Money Flow Multiplier × Close × Volume). "
+        "Demeaning strips out structural Close=High drift (such as daily T-bill interest accrual)."
     )
 
-    signed_dvol, close, last_dt = load_daily_flow_data()
+    dvol_raw, dvol_demean, close, last_dt = load_daily_flow_data()
 
-    # Timeframe selector (defaults to Week)
-    tf = st.radio(
-        "Timeframe",
-        options=["Week", "Month", "Year", "3 Years"],
-        horizontal=True,
-        label_visibility="collapsed",
-        key="rot_timeframe",
-    )
+    # Controls row: Timeframe + T-bill & Demean toggles
+    ctrl1, ctrl2, ctrl3 = st.columns([2.4, 1.3, 1.5])
+    with ctrl1:
+        tf = st.radio(
+            "Timeframe",
+            options=["Week", "Month", "Year", "3 Years"],
+            horizontal=True,
+            label_visibility="collapsed",
+            key="rot_timeframe",
+        )
+    with ctrl2:
+        include_tbills = st.checkbox("Include T-bills (SGOV/BIL)", value=False, key="rot_inc_tbills")
+    with ctrl3:
+        use_demean = st.checkbox("Demean Flow (Strip Drift)", value=True, key="rot_demean")
 
-    flow_df, ret_df, headers, drop_labels = aggregate_timeframe(signed_dvol, close, tf, last_dt)
+    active_dvol = dvol_demean if use_demean else dvol_raw
+    if not include_tbills:
+        keep_cols = [c for c in active_dvol.columns if c not in TBILL_TICKERS]
+        active_dvol = active_dvol[keep_cols]
+        active_close = close[keep_cols]
+    else:
+        active_close = close
+
+    flow_df, ret_df, headers, drop_labels = aggregate_timeframe(active_dvol, active_close, tf, last_dt)
     max_idx = len(flow_df) - 1
+    jump_key = f"rot_jump_{tf}"
 
     # Reset pointer to latest period whenever timeframe changes
     if st.session_state.get("rot_last_tf") != tf:
         st.session_state["rot_period_idx"] = max_idx
+        st.session_state[jump_key] = max_idx
         st.session_state["rot_last_tf"] = tf
 
     if "rot_period_idx" not in st.session_state:
         st.session_state["rot_period_idx"] = max_idx
     st.session_state["rot_period_idx"] = int(np.clip(st.session_state["rot_period_idx"], 0, max_idx))
 
+    if jump_key not in st.session_state or st.session_state[jump_key] not in range(max_idx + 1):
+        st.session_state[jump_key] = st.session_state["rot_period_idx"]
+
     def _prev():
-        st.session_state["rot_period_idx"] = max(0, st.session_state["rot_period_idx"] - 1)
+        new_i = max(0, st.session_state["rot_period_idx"] - 1)
+        st.session_state["rot_period_idx"] = new_i
+        st.session_state[jump_key] = new_i
 
     def _next():
-        st.session_state["rot_period_idx"] = min(max_idx, st.session_state["rot_period_idx"] + 1)
+        new_i = min(max_idx, st.session_state["rot_period_idx"] + 1)
+        st.session_state["rot_period_idx"] = new_i
+        st.session_state[jump_key] = new_i
 
     def _jump():
-        st.session_state["rot_period_idx"] = int(st.session_state["rot_jump_sel"])
+        val = st.session_state.get(jump_key)
+        if val is not None:
+            st.session_state["rot_period_idx"] = int(np.clip(int(val), 0, max_idx))
 
     idx = st.session_state["rot_period_idx"]
     prev_lbl = f"← {tf} before" if tf != "3 Years" else "← 1Y earlier"
@@ -275,9 +302,8 @@ def render_sector_rotation_tab():
     st.selectbox(
         "Jump to period",
         options=list(range(max_idx, -1, -1)),
-        index=max_idx - idx,
         format_func=lambda i: drop_labels[i],
-        key="rot_jump_sel",
+        key=jump_key,
         on_change=_jump,
         label_visibility="collapsed",
     )
