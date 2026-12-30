@@ -400,7 +400,59 @@ def run_regime_backtest(
         index=sub_idx,
     )
     return out.loc[out.index >= pd.Timestamp(cfg["start"])]
+    
+def compute_regime_stats(name: str, df: pd.DataFrame, cfg: dict) -> dict:
+    trigs = df[df["Trigger_Active"]]
+    peak_dt = pd.Timestamp(cfg["peak"]) if cfg["peak"] else None
+    trough_dt = pd.Timestamp(cfg["trough"]) if cfg["trough"] else None
 
+    if not trigs.empty:
+        first_trig = trigs.index[0]
+        days_vs_peak = int((first_trig - peak_dt).days) if peak_dt is not None else np.nan
+        loc = int(df.index.searchsorted(first_trig))
+
+        def fwd_ret(series: pd.Series, horizon: int) -> float:
+            if loc + horizon < len(series):
+                return float((series.iloc[loc + horizon] / series.iloc[loc] - 1.0) * 100.0)
+            return np.nan
+
+        mae_63 = float((df["SPX"].iloc[loc : min(len(df), loc + 63)].max() / df["SPX"].iloc[loc] - 1.0) * 100.0)
+        spx_21 = fwd_ret(df["SPX"], 21)
+        spx_63 = fwd_ret(df["SPX"], 63)
+        spx_126 = fwd_ret(df["SPX"], 126)
+        epi_126 = fwd_ret(df["Epicenter"], 126)
+        first_trig_str = first_trig.strftime("%Y-%m-%d")
+        vix_at_trig = float(df["VIX"].iloc[loc])
+    else:
+        first_trig_str, days_vs_peak, vix_at_trig = "NO TRIGGER", np.nan, np.nan
+        spx_21 = spx_63 = spx_126 = epi_126 = mae_63 = np.nan
+
+    vc_str = "None"
+    if peak_dt is not None:
+        post_peak = df.loc[df.index >= peak_dt]
+        vc_hits = post_peak[post_peak["VIX_Climax_3"] >= 2]
+        if not vc_hits.empty:
+            vc_dt = vc_hits.index[0]
+            if trough_dt is not None:
+                vc_str = f"{vc_dt.strftime('%Y-%m-%d')} ({(vc_dt - trough_dt).days:+d}d vs low)"
+            else:
+                vc_str = vc_dt.strftime("%Y-%m-%d")
+
+    return {
+        "Regime": name,
+        "Type": "Control" if cfg["is_control"] else "Capex Bust",
+        "Epicenter": cfg["epicenter"],
+        "1st Trigger": first_trig_str,
+        "vs. Peak (d)": days_vs_peak,
+        "VIX @ Trig": round(vix_at_trig, 1) if pd.notna(vix_at_trig) else np.nan,
+        "SPX +21d%": round(spx_21, 1) if pd.notna(spx_21) else np.nan,
+        "SPX +63d%": round(spx_63, 1) if pd.notna(spx_63) else np.nan,
+        "SPX +126d%": round(spx_126, 1) if pd.notna(spx_126) else np.nan,
+        "Epi +126d%": round(epi_126, 1) if pd.notna(epi_126) else np.nan,
+        "63d Squeeze MAE%": round(mae_63, 1) if pd.notna(mae_63) else np.nan,
+        "VIX Climax": vc_str,
+        "Peak Mkt-Only%": round(float(df["Market_Only_100"].max()), 1) if not df.empty else np.nan,
+    }
 
 # ---------------------------------------------------------------------------
 # 4. PLOTLY 3-PANEL SIGNAL HISTORY CHART (MATCHES LIVE DASHBOARD)
