@@ -4,7 +4,6 @@ import plotly.graph_objects as go
 import streamlit as st
 import yfinance as yf
 
-# Exact 17-ETF universe from your rotation chart
 ETF_LABELS = {
     "SGOV": "T-bills SGOV",
     "BIL":  "T-bills BIL",
@@ -36,7 +35,7 @@ def _fmt_dollars(val: float) -> str:
 
 
 @st.cache_data(ttl=3600, show_spinner="Downloading ETF flow history...")
-def load_weekly_flow_data():
+def load_daily_flow_data():
     tickers = list(ETF_LABELS.keys())
     raw = yf.download(tickers, start="1999-01-01", auto_adjust=True, progress=False)
 
@@ -51,28 +50,73 @@ def load_weekly_flow_data():
     # Daily Chaikin Money Flow Multiplier: [(C - L) - (H - C)] / (H - L) in [-1, 1]
     hl_range = (high - low).replace(0, np.nan)
     mfm = (((close - low) - (high - close)) / hl_range).clip(-1.0, 1.0).fillna(0.0)
-
-    # Signed Dollar Volume ($)
     signed_dvol = mfm * close * vol
 
-    # Weekly aggregates (week ending Friday; min_count=1 keeps pre-inception ETFs as NaN)
-    wk_flow = signed_dvol.resample("W-FRI").sum(min_count=1)
-    wk_ret = close.resample("W-FRI").last().pct_change(fill_method=None) * 100.0
-    wk_flow_4w = wk_flow.rolling(4, min_periods=1).sum()
-
-    # Keep only weeks with at least 4 active ETFs
-    valid_weeks = wk_flow.notna().sum(axis=1) >= 4
-    wk_flow = wk_flow.loc[valid_weeks]
-    wk_ret = wk_ret.reindex(wk_flow.index)
-    wk_flow_4w = wk_flow_4w.reindex(wk_flow.index)
-
     last_trading_day = close.dropna(how="all").index[-1]
-    return wk_flow, wk_ret, wk_flow_4w, last_trading_day
+    return signed_dvol, close, last_trading_day
 
 
-def build_rotation_sankey(week_series: pd.Series) -> go.Figure:
-    s = week_series.dropna()
-    s = s[s.abs() > 1e5]  # drop near-zero noise
+def aggregate_timeframe(signed_dvol: pd.DataFrame, close: pd.DataFrame, timeframe: str, last_dt: pd.Timestamp):
+    """Returns (flow_df, ret_df, display_headers, dropdown_labels)."""
+    if timeframe == "Week":
+        flow = signed_dvol.resample("W-FRI").sum(min_count=1)
+        px = close.resample("W-FRI").last()
+        ret = px.pct_change(fill_method=None) * 100.0
+        valid = flow.notna().sum(axis=1) >= 4
+        flow, ret = flow.loc[valid], ret.loc[valid]
+
+        headers, labels = [], []
+        for i, dt in enumerate(flow.index):
+            is_last = (i == len(flow) - 1)
+            disp_dt = min(dt, last_dt) if is_last else dt
+            prefix = "Current week to " if is_last else "Week to "
+            headers.append(f"{prefix}{disp_dt.strftime('%d %B %Y')}")
+            labels.append(f"Week ending {disp_dt.strftime('%Y-%m-%d')} ({int(flow.iloc[i].notna().sum())} ETFs)")
+        return flow, ret, headers, labels
+
+    elif timeframe == "Month":
+        p_idx = signed_dvol.index.to_period("M")
+        flow = signed_dvol.groupby(p_idx).sum(min_count=1)
+        px = close.groupby(p_idx).last()
+        ret = px.pct_change(fill_method=None) * 100.0
+        valid = flow.notna().sum(axis=1) >= 4
+        flow, ret = flow.loc[valid], ret.loc[valid]
+
+        headers = [f"Month of {p.strftime('%B %Y')}" for p in flow.index]
+        labels = [f"{p.strftime('%B %Y')} ({int(flow.iloc[i].notna().sum())} ETFs)" for i, p in enumerate(flow.index)]
+        return flow, ret, headers, labels
+
+    elif timeframe == "Year":
+        p_idx = signed_dvol.index.to_period("Y")
+        flow = signed_dvol.groupby(p_idx).sum(min_count=1)
+        px = close.groupby(p_idx).last()
+        ret = px.pct_change(fill_method=None) * 100.0
+        valid = flow.notna().sum(axis=1) >= 4
+        flow, ret = flow.loc[valid], ret.loc[valid]
+
+        headers = [f"Year of {p.year}" for p in flow.index]
+        labels = [f"{p.year} ({int(flow.iloc[i].notna().sum())} ETFs)" for i, p in enumerate(flow.index)]
+        return flow, ret, headers, labels
+
+    else:  # "3 Years" (rolling 3-calendar-year windows, e.g., 2024–2026)
+        p_idx = signed_dvol.index.to_period("Y")
+        yr_flow = signed_dvol.groupby(p_idx).sum(min_count=1)
+        yr_px = close.groupby(p_idx).last()
+
+        flow = yr_flow.rolling(3, min_periods=1).sum()
+        ret = yr_px.pct_change(3, fill_method=None) * 100.0
+        # Keep windows with at least 3 years of history (starts 2001 = 1999–2001)
+        valid = (flow.notna().sum(axis=1) >= 4) & (np.arange(len(flow)) >= 2)
+        flow, ret = flow.loc[valid], ret.loc[valid]
+
+        headers = [f"3 Years: {p.year - 2}–{p.year}" for p in flow.index]
+        labels = [f"{p.year - 2}–{p.year} ({int(flow.iloc[i].notna().sum())} ETFs)" for i, p in enumerate(flow.index)]
+        return flow, ret, headers, labels
+
+
+def build_rotation_sankey(period_series: pd.Series) -> go.Figure:
+    s = period_series.dropna()
+    s = s[s.abs() > 1e5]
 
     outflows = s[s < 0].abs().sort_values(ascending=False)
     inflows = s[s > 0].sort_values(ascending=False)
@@ -81,26 +125,29 @@ def build_rotation_sankey(week_series: pd.Series) -> go.Figure:
     total_in = float(inflows.sum())
     net_diff = total_in - total_out
 
-    # Left nodes (red outflows + optional gray balancing node)
-    left_items = [(f"{ETF_LABELS[t]} <b>{_fmt_dollars(v)}</b>", float(v), "#c92a2a", "rgba(201, 42, 42, 0.38)")
-                  for t, v in outflows.items()]
+    left_items = [
+        (f"{ETF_LABELS[t]} <b>{_fmt_dollars(v)}</b>", float(v), "#c92a2a", "rgba(201, 42, 42, 0.38)")
+        for t, v in outflows.items()
+    ]
     if net_diff > 1e5:
-        left_items.append((f"From outside these funds <b>{_fmt_dollars(net_diff)}</b>", net_diff, "#868e96", "rgba(134, 142, 150, 0.35)"))
+        left_items.append(
+            (f"From outside these funds <b>{_fmt_dollars(net_diff)}</b>", net_diff, "#868e96", "rgba(134, 142, 150, 0.35)")
+        )
 
-    # Right nodes (green inflows + optional gray balancing node)
-    right_items = [(f"{ETF_LABELS[t]} <b>{_fmt_dollars(v)}</b>", float(v), "#2b8a3e", "rgba(43, 138, 62, 0.38)")
-                   for t, v in inflows.items()]
+    right_items = [
+        (f"{ETF_LABELS[t]} <b>{_fmt_dollars(v)}</b>", float(v), "#2b8a3e", "rgba(43, 138, 62, 0.38)")
+        for t, v in inflows.items()
+    ]
     if net_diff < -1e5:
-        right_items.append((f"To outside these funds <b>{_fmt_dollars(abs(net_diff))}</b>", abs(net_diff), "#868e96", "rgba(134, 142, 150, 0.35)"))
+        right_items.append(
+            (f"To outside these funds <b>{_fmt_dollars(abs(net_diff))}</b>", abs(net_diff), "#868e96", "rgba(134, 142, 150, 0.35)")
+        )
 
-    # Build node arrays: [Left Nodes..., Center Spine, Right Nodes...]
     labels, node_colors, node_x, node_y = [], [], [], []
     sources, targets, values, link_colors = [], [], [], []
 
-    n_left = len(left_items)
-    center_idx = n_left
+    center_idx = len(left_items)
 
-    # Compute proportional Y positions so top-to-bottom sorting stays exact
     left_tot = sum(x[1] for x in left_items) or 1.0
     cum = 0.0
     for idx, (lbl, val, ncol, lcol) in enumerate(left_items):
@@ -115,7 +162,6 @@ def build_rotation_sankey(week_series: pd.Series) -> go.Figure:
         values.append(val)
         link_colors.append(lcol)
 
-    # Center Spine
     labels.append("")
     node_colors.append("#212529")
     node_x.append(0.50)
@@ -176,70 +222,75 @@ def build_rotation_sankey(week_series: pd.Series) -> go.Figure:
 
 
 def render_sector_rotation_tab():
-    st.subheader("Weekly Sector & Asset Rotation Flow")
+    st.subheader("Sector & Asset Rotation Flow")
     st.caption(
-        "Proxy based on **Weekly Signed Dollar Volume** (Chaikin Money Flow Multiplier × Close × Volume) "
-        "across 17 sector & macro ETFs. Measures weekly buying/selling pressure rather than official issuer creation/redemption units."
+        "Proxy based on **Signed Dollar Volume** (Chaikin Money Flow Multiplier × Close × Volume) "
+        "across 17 sector & macro ETFs. Measures buying/selling pressure rather than official issuer creation/redemption units."
     )
 
-    wk_flow, wk_ret, wk_flow_4w, last_dt = load_weekly_flow_data()
-    weeks = wk_flow.index
-    max_idx = len(weeks) - 1
+    signed_dvol, close, last_dt = load_daily_flow_data()
 
-    # Initialize to current (most recent) week
-    if "rot_week_idx" not in st.session_state:
-        st.session_state["rot_week_idx"] = max_idx
-    st.session_state["rot_week_idx"] = int(np.clip(st.session_state["rot_week_idx"], 0, max_idx))
+    # Timeframe selector (defaults to Week)
+    tf = st.radio(
+        "Timeframe",
+        options=["Week", "Month", "Year", "3 Years"],
+        horizontal=True,
+        label_visibility="collapsed",
+        key="rot_timeframe",
+    )
 
-    def _prev_week():
-        st.session_state["rot_week_idx"] = max(0, st.session_state["rot_week_idx"] - 1)
+    flow_df, ret_df, headers, drop_labels = aggregate_timeframe(signed_dvol, close, tf, last_dt)
+    max_idx = len(flow_df) - 1
 
-    def _next_week():
-        st.session_state["rot_week_idx"] = min(max_idx, st.session_state["rot_week_idx"] + 1)
+    # Reset pointer to latest period whenever timeframe changes
+    if st.session_state.get("rot_last_tf") != tf:
+        st.session_state["rot_period_idx"] = max_idx
+        st.session_state["rot_last_tf"] = tf
 
-    def _jump_week():
-        st.session_state["rot_week_idx"] = int(st.session_state["rot_week_jump"])
+    if "rot_period_idx" not in st.session_state:
+        st.session_state["rot_period_idx"] = max_idx
+    st.session_state["rot_period_idx"] = int(np.clip(st.session_state["rot_period_idx"], 0, max_idx))
 
-    # Navigation Bar: [ ← Week before ]   Week to DD Month YYYY   [ Week after → ]
-    idx = st.session_state["rot_week_idx"]
-    cur_wk = weeks[idx]
-    disp_dt = min(cur_wk, last_dt) if idx == max_idx else cur_wk
-    wk_tag = "Current week to " if idx == max_idx else "Week to "
+    def _prev():
+        st.session_state["rot_period_idx"] = max(0, st.session_state["rot_period_idx"] - 1)
+
+    def _next():
+        st.session_state["rot_period_idx"] = min(max_idx, st.session_state["rot_period_idx"] + 1)
+
+    def _jump():
+        st.session_state["rot_period_idx"] = int(st.session_state["rot_jump_sel"])
+
+    idx = st.session_state["rot_period_idx"]
+    prev_lbl = f"← {tf} before" if tf != "3 Years" else "← 1Y earlier"
+    next_lbl = f"{tf} after →" if tf != "3 Years" else "1Y later →"
 
     c1, c2, c3 = st.columns([1.2, 3.6, 1.2])
     with c1:
-        st.button("← Week before", on_click=_prev_week, disabled=(idx == 0), use_container_width=True)
+        st.button(prev_lbl, on_click=_prev, disabled=(idx == 0), use_container_width=True)
     with c2:
-        st.markdown(
-            f"<h4 style='text-align:center; margin:4px 0 0 0;'>{wk_tag}{disp_dt.strftime('%d %B %Y')}</h4>",
-            unsafe_allow_html=True,
-        )
+        st.markdown(f"<h4 style='text-align:center; margin:4px 0 0 0;'>{headers[idx]}</h4>", unsafe_allow_html=True)
     with c3:
-        st.button("Week after →", on_click=_next_week, disabled=(idx == max_idx), use_container_width=True)
+        st.button(next_lbl, on_click=_next, disabled=(idx == max_idx), use_container_width=True)
 
-    # Quick Historical Jump (so you don't have to click back hundreds of weeks)
     st.selectbox(
-        "Jump to any historical week",
+        "Jump to period",
         options=list(range(max_idx, -1, -1)),
         index=max_idx - idx,
-        format_func=lambda i: f"Week ending {weeks[i].strftime('%Y-%m-%d')} ({int(wk_flow.iloc[i].notna().sum())} ETFs)",
-        key="rot_week_jump",
-        on_change=_jump_week,
+        format_func=lambda i: drop_labels[i],
+        key="rot_jump_sel",
+        on_change=_jump,
         label_visibility="collapsed",
     )
 
-    # Sankey Chart
-    row_flow = wk_flow.iloc[idx]
+    row_flow = flow_df.iloc[idx]
     fig = build_rotation_sankey(row_flow)
     st.plotly_chart(fig, use_container_width=True)
 
-    # Underlying Breakdown Table
     tbl = pd.DataFrame({
         "ETF": [ETF_LABELS[t] for t in row_flow.dropna().index],
-        "Weekly Flow ($M)": (row_flow.dropna() / 1e6).round(1),
-        "4-Week Flow ($M)": (wk_flow_4w.iloc[idx].reindex(row_flow.dropna().index) / 1e6).round(1),
-        "Weekly Return (%)": wk_ret.iloc[idx].reindex(row_flow.dropna().index).round(2),
-    }).sort_values("Weekly Flow ($M)", ascending=False)
+        f"{tf} Flow ($M)": (row_flow.dropna() / 1e6).round(1),
+        f"{tf} Return (%)": ret_df.iloc[idx].reindex(row_flow.dropna().index).round(2),
+    }).sort_values(f"{tf} Flow ($M)", ascending=False)
 
     st.dataframe(tbl, use_container_width=True, hide_index=True)
 
