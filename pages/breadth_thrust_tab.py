@@ -21,27 +21,32 @@ def _chk(flag: bool) -> str:
 
 @st.cache_data(ttl=3600, show_spinner="Fetching 66-stock breadth basket & flow data...")
 def load_breadth_thrust_data():
-    # 1. Index & Flow Tickers
-    idx_raw = yf.download(["SPY", "XLG", "RSP"], period="2y", progress=False, auto_adjust=True)["Close"].dropna()
+    # Fetch 3y so 200-DMA and EMAs are fully warmed up before trimming to 2y
+    idx_raw = yf.download(["SPY", "XLG", "RSP"], period="3y", progress=False, auto_adjust=True)["Close"].dropna()
     idx_raw.index = pd.to_datetime(idx_raw.index).tz_localize(None).normalize()
 
-    # 2. 66-Stock Breadth Basket
-    raw_b = yf.download(BREADTH_TICKERS, period="2y", progress=False, auto_adjust=True)["Close"].dropna(axis=1, how="all")
+    raw_b = yf.download(BREADTH_TICKERS, period="3y", progress=False, auto_adjust=True)["Close"].dropna(axis=1, how="all")
     raw_b.index = pd.to_datetime(raw_b.index).tz_localize(None).normalize()
+    basket_n = raw_b.shape[1]
 
     rets_b = raw_b.pct_change()
     adv = (rets_b > 0).sum(axis=1)
     dec = (rets_b < 0).sum(axis=1)
     total = (adv + dec).replace(0, np.nan)
-    net_adv = adv - dec
 
     # Core Breadth Series
     pct_up = adv / total
     zbt = pct_up.ewm(span=10, adjust=False).mean()
     whaley_rat = adv.rolling(5).sum() / dec.rolling(5).sum().replace(0, np.nan)
-    pct50 = (raw_b > raw_b.rolling(50).mean()).mean(axis=1) * 100.0
-    pct200 = (raw_b > raw_b.rolling(200).mean()).mean(axis=1) * 100.0
-    mcclellan = net_adv.ewm(span=19, adjust=False).mean() - net_adv.ewm(span=39, adjust=False).mean()
+
+    ma50 = raw_b.rolling(50).mean()
+    ma200 = raw_b.rolling(200).mean()
+    pct50 = (raw_b > ma50).where(ma50.notna()).mean(axis=1) * 100.0
+    pct200 = (raw_b > ma200).where(ma200.notna()).mean(axis=1) * 100.0
+
+    # Ratio-Adjusted McClellan Oscillator (normalized for basket size)
+    rana = ((adv - dec) / total) * 1000.0
+    mcclellan = rana.ewm(span=19, adjust=False).mean() - rana.ewm(span=39, adjust=False).mean()
 
     # Thrust Triggers
     whaley_trig = (whaley_rat >= 3.0) & (whaley_rat.shift(1) < 3.0)
@@ -78,10 +83,11 @@ def load_breadth_thrust_data():
         boost_rem[i] = rem
 
     # Align to SPY index
+    xlg_rsp = idx_raw["XLG"] / idx_raw["RSP"]
     df = pd.DataFrame({
         "SPY": idx_raw["SPY"],
-        "XLG_RSP": idx_raw["XLG"] / idx_raw["RSP"],
-        "XLG_RSP_200": (idx_raw["XLG"] / idx_raw["RSP"]).rolling(200).mean(),
+        "XLG_RSP": xlg_rsp,
+        "XLG_RSP_200": xlg_rsp.rolling(200).mean(),
         "Pct50": pct50,
         "Pct200": pct200,
         "ZBT": zbt,
@@ -96,36 +102,47 @@ def load_breadth_thrust_data():
         "Boost_Rem": boost_rem,
     }).dropna(subset=["SPY"])
 
-    return df, zbt_armed_now
+    # Trim to clean 2-year display window
+    cutoff = df.index[-1] - pd.DateOffset(years=2)
+    df = df.loc[df.index >= cutoff]
+
+    return df, zbt_armed_now, basket_n
 
 
 def render_breadth_thrust_tab():
     st.header("Breadth Thrust & Market Participation Radar")
-    st.caption(
-        "Tracks institutional buying thrusts (Whaley 3:1, Zweig ZBT, 90% > 50-DMA, 90% Up-Days), "
-        "internal participation, McClellan momentum, and passive-flow concentration (`XLG / RSP`)."
-    )
 
-    df, zbt_armed_now = load_breadth_thrust_data()
+    df, zbt_armed_now, basket_n = load_breadth_thrust_data()
     last = df.iloc[-1]
     as_of = df.index[-1].strftime("%Y-%m-%d")
+
+    st.caption(
+        f"Tracks institutional buying thrusts (Whaley 3:1, Zweig ZBT, 90% > 50-DMA, 90% Up-Days), "
+        f"internal participation (N={basket_n} large-cap basket), ratio-adjusted McClellan momentum, "
+        f"and passive-flow concentration (`XLG / RSP`). Data as of {as_of}."
+    )
 
     thrust_dates = df.index[df["Any_Thrust"]]
     last_thrust_str = thrust_dates[-1].strftime("%Y-%m-%d") if len(thrust_dates) else "None (2y)"
 
     # ==========================================================================
-    # 1. HERO KPIs
+    # 1. HERO KPIs (High-level regime status; neutral labels use delta_color="off")
     # ==========================================================================
-    c1, c2, c3, c4, c5 = st.columns(5)
+    c1, c2, c3, c4 = st.columns(4)
     c1.metric(
         "42d Thrust Window",
         f"{int(last['Boost_Rem'])}d left" if last["Boost_Rem"] > 0 else "Inactive",
         f"Last: {last_thrust_str}",
+        delta_color="normal" if last["Boost_Rem"] > 0 else "off",
     )
-    c2.metric("% > 50-DMA", f"{last['Pct50']:.1f}%", "Thrust ≥ 90% | Washout ≤ 20%")
-    c3.metric("% > 200-DMA", f"{last['Pct200']:.1f}%", f"As of {as_of}")
-    c4.metric("ZBT EMA(10)", f"{last['ZBT']:.3f}", "ARMED (<0.40)" if zbt_armed_now else "Trigger ≥ 0.615")
-    c5.metric("McClellan Osc.", f"{last['McClellan']:+.1f}", f"Whaley 5d: {last['Whaley_Rat']:.2f}x")
+    c2.metric("% > 50-DMA", f"{last['Pct50']:.1f}%", "Thrust ≥ 90% | Washout ≤ 20%", delta_color="off")
+    c3.metric("% > 200-DMA", f"{last['Pct200']:.1f}%", f"N={basket_n} basket", delta_color="off")
+    c4.metric(
+        "McClellan Osc. (RA)",
+        f"{last['McClellan']:+.1f}",
+        "Positive Momentum" if last["McClellan"] >= 0 else "Negative Momentum",
+        delta_color="normal" if last["McClellan"] >= 0 else "inverse",
+    )
 
     # ==========================================================================
     # 2. THRUST READINESS & PASSIVE-FLOW TRACKER
@@ -149,11 +166,16 @@ def render_breadth_thrust_tab():
         ratio_now = last["XLG_RSP"]
         ratio_200 = last["XLG_RSP_200"]
         ratio_63d = (ratio_now / df["XLG_RSP"].iloc[-63] - 1.0) * 100.0 if len(df) >= 63 else 0.0
-        regime_lbl = "Mega-Cap Passive Bid (XLG Leading)" if ratio_now > ratio_200 else "Broadening / Equal-Weight (RSP Leading)"
-        st.metric("XLG / RSP Ratio vs. 200-DMA", f"{ratio_now:.3f}", f"{ratio_63d:+.1f}% (3m) | {regime_lbl}")
-        st.caption(
-            f"200-DMA: `{ratio_200:.3f}`. Rising above 200-DMA favors mega-cap passive inflows (`QQQ`/`XLG`); "
-            "falling below signals equal-weight broadening (`RSP`)."
+        regime_lbl = "Mega-Cap Bid (XLG Leading)" if ratio_now > ratio_200 else "Broadening (RSP Leading)"
+        st.metric(
+            "XLG / RSP Ratio vs. 200-DMA",
+            f"{ratio_now:.3f}",
+            f"{ratio_63d:+.1f}% (3m) | {regime_lbl}",
+            delta_color="normal" if ratio_63d >= 0 else "inverse",
+        )
+        st.line_chart(
+            df[["XLG_RSP", "XLG_RSP_200"]].rename(columns={"XLG_RSP": "XLG/RSP", "XLG_RSP_200": "200-DMA"}),
+            height=135,
         )
 
     # ==========================================================================
@@ -165,15 +187,23 @@ def render_breadth_thrust_tab():
     spy_df = pd.DataFrame({"Date": df.index, "SPY": df["SPY"].values})
     ev_rows = []
     for dt, row in df.iterrows():
+        sigs = []
         if row["Whaley_Trig"]:
-            ev_rows.append({"Date": dt, "SPY": row["SPY"], "Signal": "Whaley 3:1"})
+            sigs.append("Whaley 3:1")
         if row["ZBT_Trig"]:
-            ev_rows.append({"Date": dt, "SPY": row["SPY"], "Signal": "Zweig ZBT"})
+            sigs.append("Zweig ZBT")
         if row["T90_Trig"]:
-            ev_rows.append({"Date": dt, "SPY": row["SPY"], "Signal": "90% > 50-DMA"})
+            sigs.append("90% > 50-DMA")
         if row["Up90_Day"]:
-            ev_rows.append({"Date": dt, "SPY": row["SPY"], "Signal": "90% Up-Day"})
-    ev_df = pd.DataFrame(ev_rows) if ev_rows else pd.DataFrame(columns=["Date", "SPY", "Signal"])
+            sigs.append("90% Up-Day")
+        if sigs:
+            ev_rows.append({
+                "Date": dt,
+                "SPY": row["SPY"],
+                "Category": "Multi-Signal" if len(sigs) > 1 else sigs[0],
+                "Details": " + ".join(sigs),
+            })
+    ev_df = pd.DataFrame(ev_rows) if ev_rows else pd.DataFrame(columns=["Date", "SPY", "Category", "Details"])
 
     spy_line = alt.Chart(spy_df).mark_line(color="#E2E8F0", strokeWidth=1.6).encode(
         x=alt.X("Date:T", title=None),
@@ -181,18 +211,22 @@ def render_breadth_thrust_tab():
         tooltip=[alt.Tooltip("Date:T", format="%Y-%m-%d"), alt.Tooltip("SPY:Q", format=",.2f")],
     )
     if not ev_df.empty:
-        pts = alt.Chart(ev_df).mark_point(filled=True, size=110, stroke="#0F172A", strokeWidth=0.6).encode(
+        pts = alt.Chart(ev_df).mark_point(filled=True, size=120, stroke="#0F172A", strokeWidth=0.8).encode(
             x="Date:T",
             y="SPY:Q",
             color=alt.Color(
-                "Signal:N",
+                "Category:N",
                 scale=alt.Scale(
-                    domain=["Whaley 3:1", "Zweig ZBT", "90% > 50-DMA", "90% Up-Day"],
-                    range=["#22C55E", "#FACC15", "#38BDF8", "#A855F7"],
+                    domain=["Multi-Signal", "Whaley 3:1", "Zweig ZBT", "90% > 50-DMA", "90% Up-Day"],
+                    range=["#F97316", "#22C55E", "#FACC15", "#38BDF8", "#A855F7"],
                 ),
                 legend=alt.Legend(orient="top", title=None),
             ),
-            tooltip=[alt.Tooltip("Date:T", format="%Y-%m-%d"), "Signal:N", alt.Tooltip("SPY:Q", format=",.2f")],
+            tooltip=[
+                alt.Tooltip("Date:T", format="%Y-%m-%d"),
+                alt.Tooltip("Details:N", title="Trigger(s)"),
+                alt.Tooltip("SPY:Q", format=",.2f"),
+            ],
         )
         st.altair_chart((spy_line + pts).properties(height=320).interactive(), use_container_width=True)
     else:
@@ -200,10 +234,10 @@ def render_breadth_thrust_tab():
 
     ch1, ch2 = st.columns(2)
     with ch1:
-        st.markdown("**% of Basket Above 50-DMA & 200-DMA**")
+        st.markdown(f"**% of Basket (N={basket_n}) Above 50-DMA & 200-DMA**")
         st.line_chart(df[["Pct50", "Pct200"]].rename(columns={"Pct50": "% > 50-DMA", "Pct200": "% > 200-DMA"}), height=240)
     with ch2:
-        st.markdown("**McClellan Oscillator (19/39 EMA of Net Advances)**")
+        st.markdown("**Ratio-Adjusted McClellan Oscillator (19/39 EMA)**")
         st.area_chart(df[["McClellan"]], height=240)
 
     # ==========================================================================
