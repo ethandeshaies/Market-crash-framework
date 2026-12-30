@@ -255,39 +255,22 @@ def render_sector_rotation_tab():
     else:
         active_close = close
 
-    flow_df, ret_df, headers, drop_labels = aggregate_timeframe(active_dvol, active_close, tf, last_dt)
+flow_df, ret_df, headers, drop_labels = aggregate_timeframe(active_dvol, active_close, tf, last_dt)
     max_idx = len(flow_df) - 1
-    jump_key = f"rot_jump_{tf}"
+    idx_key = f"rot_idx_{tf}"
 
-    # Reset pointer to latest period whenever timeframe changes
-    if st.session_state.get("rot_last_tf") != tf:
-        st.session_state["rot_period_idx"] = max_idx
-        st.session_state[jump_key] = max_idx
-        st.session_state["rot_last_tf"] = tf
-
-    if "rot_period_idx" not in st.session_state:
-        st.session_state["rot_period_idx"] = max_idx
-    st.session_state["rot_period_idx"] = int(np.clip(st.session_state["rot_period_idx"], 0, max_idx))
-
-    if jump_key not in st.session_state or st.session_state[jump_key] not in range(max_idx + 1):
-        st.session_state[jump_key] = st.session_state["rot_period_idx"]
+    # Single source of truth for both the buttons and the dropdown
+    cur_val = st.session_state.get(idx_key, max_idx)
+    if not isinstance(cur_val, (int, np.integer)) or cur_val < 0 or cur_val > max_idx:
+        st.session_state[idx_key] = max_idx
 
     def _prev():
-        new_i = max(0, st.session_state["rot_period_idx"] - 1)
-        st.session_state["rot_period_idx"] = new_i
-        st.session_state[jump_key] = new_i
+        st.session_state[idx_key] = max(0, int(st.session_state[idx_key]) - 1)
 
     def _next():
-        new_i = min(max_idx, st.session_state["rot_period_idx"] + 1)
-        st.session_state["rot_period_idx"] = new_i
-        st.session_state[jump_key] = new_i
+        st.session_state[idx_key] = min(max_idx, int(st.session_state[idx_key]) + 1)
 
-    def _jump():
-        val = st.session_state.get(jump_key)
-        if val is not None:
-            st.session_state["rot_period_idx"] = int(np.clip(int(val), 0, max_idx))
-
-    idx = st.session_state["rot_period_idx"]
+    idx = int(st.session_state[idx_key])
     prev_lbl = f"← {tf} before" if tf != "3 Years" else "← 1Y earlier"
     next_lbl = f"{tf} after →" if tf != "3 Years" else "1Y later →"
 
@@ -303,11 +286,11 @@ def render_sector_rotation_tab():
         "Jump to period",
         options=list(range(max_idx, -1, -1)),
         format_func=lambda i: drop_labels[i],
-        key=jump_key,
-        on_change=_jump,
+        key=idx_key,
         label_visibility="collapsed",
     )
 
+    row_flow = flow_df.iloc[idx]
     row_flow = flow_df.iloc[idx]
     fig = build_rotation_sankey(row_flow)
     st.plotly_chart(fig, use_container_width=True)
