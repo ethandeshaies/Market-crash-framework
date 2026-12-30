@@ -1004,14 +1004,14 @@ def plot_v41_gauges(v41: dict) -> go.Figure:
         go.Indicator(
             mode="gauge+number",
             value=v41["structural"],
-            number={"suffix": " / 80"},
+            number={"suffix": " / 51"},
             gauge={
-                "axis": {"range": [0, 80]},
-                "bar": {"color": "#EF553B" if v41["structural"] >= 65 else "#FFA15A"},
+                "axis": {"range": [0, 51]},
+                "bar": {"color": "#EF553B" if v41["structural"] >= 38 else "#FFA15A"},
                 "steps": [
-                    {"range": [0, 40], "color": "rgba(0,204,150,0.18)"},
-                    {"range": [40, 65], "color": "rgba(255,161,90,0.22)"},
-                    {"range": [65, 80], "color": "rgba(239,85,59,0.28)"},
+                    {"range": [0, 25], "color": "rgba(0,204,150,0.18)"},
+                    {"range": [25, 38], "color": "rgba(255,161,90,0.22)"},
+                    {"range": [38, 51], "color": "rgba(239,85,59,0.28)"},
                 ],
                 "threshold": {"line": {"color": "#EF553B", "width": 3}, "thickness": 0.8, "value": 65},
             },
@@ -1551,7 +1551,7 @@ def render_capex_cycle_tab() -> None:
             st.info(f"**CYCLE STATE: {state}.** Structural fragility below Terminal Zone (<65/80).")
 
         k1, k2, k3, k4, k5 = st.columns(5)
-        k1.metric("v4.1 Composite", f"{v41['total']} / 100", f"Struct {v41['structural']}/80 | Exec {v41['execution']}/20")
+        k1.metric("v4.1 Composite", f"{v41['total']} / 71", f"Struct {v41['structural']}/51 | Exec {v41['execution']}/20")
         k2.metric("Phase 2 VIX Climax", f"{vc['count']} / 4 Pillars", f"VIX: {fmt_val(live['vix'])}")
         k3.metric("v3.3 Bottom Model", f"{bot['count']} / 4 Pillars", "0/4 = Do Not Catch Knife")
         k4.metric("SPX / QQQ vs. 200d", fmt_val(live["spx"], "{:,.1f}"), f"QQQ<50d: {live['epi_below_50']} | <200d: {live['epi_below_200']}")
