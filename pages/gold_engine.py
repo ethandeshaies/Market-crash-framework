@@ -1,5 +1,5 @@
 # ==============================================================================
-# pages/2_gold_engine.py — SIMPLIFIED 3-BLOCK GOLD SECULAR-ENTRY ENGINE (v2.1)
+# pages/2_gold_engine.py — SIMPLIFIED 3-BLOCK GOLD SECULAR-ENTRY ENGINE (v2.2)
 # ==============================================================================
 import warnings
 warnings.filterwarnings("ignore")
@@ -123,9 +123,14 @@ def load_gold_data() -> pd.DataFrame:
     for h in [21, 42]:
         d[f"Ret_{h}d"] = (d["GLD_O"].shift(-(h + 1)) / d["GLD_O"].shift(-1) - 1.0) * 100.0 - COST_BPS
 
-    # 3-Light Secular Lock-In Strip
+    # 3-Light Secular Lock-In Strip + Live Deltas
+    gdx_gld = d["GDX"] / d["GLD"]
+    d["TIP_5d_Pct"] = (d["TIP"] / d["TIP"].shift(5) - 1.0) * 100.0
+    d["GDX_GLD_1d_Pct"] = (gdx_gld / gdx_gld.shift(1) - 1.0) * 100.0
+    d["GLD_200D_Pct"] = (d["GLD"] / d["SMA200"] - 1.0) * 100.0
+
     d["TIP_Up5d"] = d["TIP"] > d["TIP"].shift(5)
-    d["GDX_GLD_Up"] = (d["GDX"] / d["GLD"]) > (d["GDX"] / d["GLD"]).shift(1)
+    d["GDX_GLD_Up"] = gdx_gld > gdx_gld.shift(1)
     d["GLD_Above_200D"] = d["GLD"] > d["SMA200"]
     d["LockIn_Count"] = d["TIP_Up5d"].astype(int) + d["GDX_GLD_Up"].astype(int) + d["GLD_Above_200D"].astype(int)
 
@@ -135,6 +140,7 @@ def load_gold_data() -> pd.DataFrame:
     down_gate = (d["GLD"] < d["SMA50"]) | (d["GLD"].pct_change(10) <= -0.03)
 
     arm_gvz = down_gate & (d["GVZ_Ratio"] >= 1.25) & (d["GVRP"] >= 4.0)
+    d["GVZ_Flush_Zone"] = (d["GVZ_Ratio"] >= 1.25) & (d["GVRP"] >= 4.0)
     d["Gold_Armed"] = _debounce(arm_gvz & ~(d["GVZ_WICK"] <= -4.0) & ~gvz_dn, 15)
     d["Gold_GVZ_VRP"] = _debounce(
         (arm_gvz & (d["GVZ_WICK"] <= -4.0)) |
@@ -153,7 +159,7 @@ def load_gold_data() -> pd.DataFrame:
 
 
 def render_gold_tab():
-    st.title("Gold Secular-Entry Engine (v2.1)")
+    st.title("Gold Secular-Entry Engine (v2.2)")
     d = load_gold_data()
     latest = d.iloc[-1]
     latest_date = d.index[-1].strftime("%Y-%m-%d")
@@ -164,6 +170,17 @@ def render_gold_tab():
     armed_now = bool(latest["Gold_Armed"])
     recent_entry = recent_21d["Gold_Armed"].any() or recent_21d["Gold_GVZ_VRP"].any() or recent_21d["Gold_CrossLiq"].any()
     high_conv_star = "  ★ **HIGH CONVICTION (`Gold_3Way_RV`)**" if bool(latest["Gold_3Way_RV"]) else ""
+
+    # Find most recent signal across all 4 engines for FLAT banner context
+    all_sig_cols = ["Gold_Armed", "Gold_GVZ_VRP", "Gold_CrossLiq", "Gold_3Way_RV"]
+    any_sig_mask = d[all_sig_cols].fillna(False).any(axis=1)
+    last_sig_note = ""
+    if any_sig_mask.any():
+        last_dt = d.index[any_sig_mask][-1]
+        last_pos = d.index.get_loc(last_dt)
+        td_ago = (len(d) - 1) - last_pos
+        fired_names = [c for c in all_sig_cols if bool(d.loc[last_dt, c])]
+        last_sig_note = f" | Last signal: `{' + '.join(fired_names)}` on {last_dt.strftime('%Y-%m-%d')} ({td_ago}d ago)"
 
     # Lock Tranche 2 Undercut Level to most recent Armed/Triggered bar in last 5 trading days
     entry_cols = ["Gold_Armed", "Gold_GVZ_VRP", "Gold_CrossLiq"]
@@ -177,8 +194,8 @@ def render_gold_tab():
         t2_price = f"${anc_row['GLD_L']:.2f}"
         t2_sub = f"Locked to {anc_dt.strftime('%Y-%m-%d')} (Day {days_ago + 1}/5)"
     else:
-        t2_price = f"${latest['GLD_L']:.2f}"
-        t2_sub = "Current Bar (No Active 5d Window)"
+        t2_price = None
+        t2_sub = None
 
     # --------------------------------------------------------------------------
     # BLOCK 1: 4-STATE TOP BANNER
@@ -190,10 +207,11 @@ def render_gold_tab():
             f"Complete position at next Open (t+1) using **{latest['Vol_Mult']:.2f}x** Vol-Target Size. Zero `-8%` stop loss."
         )
     elif armed_now:
+        undercut_str = t2_price if t2_price else f"${latest['GLD_L']:.2f}"
         st.warning(
             f"🟡 **ARMED — DEPLOY 50% TRANCHE 1 ({latest_date}):** `GVZ` liquidation flush is live "
             f"(`GVZ/50D = {latest['GVZ_Ratio']:.2f}x`, `GVRP = {latest['GVRP']:.1f}`).{high_conv_star} "
-            f"Enter 50% at t+1 Open; hold remaining 50% for Triggered rollover or undercut below **{t2_price}**."
+            f"Enter 50% at t+1 Open; hold remaining 50% for Triggered rollover or undercut below **{undercut_str}**."
         )
     elif recent_entry and int(latest["LockIn_Count"]) >= 2 and bool(latest["GLD_Above_200D"]):
         st.info(
@@ -203,27 +221,60 @@ def render_gold_tab():
     else:
         st.info(
             f"⚪ **FLAT ({latest_date})** — No active `GVZ` liquidation flush or equity margin-call washout. "
-            f"GLD: **${latest['GLD']:.2f}** | 200-DMA: **${latest['SMA200']:.2f}**."
+            f"GLD: **${latest['GLD']:.2f}** | 200-DMA: **${latest['SMA200']:.2f}**{last_sig_note}"
         )
 
     # --------------------------------------------------------------------------
     # BLOCK 2: ENTRY ENGINES & EXECUTION READOUT
     # --------------------------------------------------------------------------
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Vol-Target Size (15%/RV20)", f"{latest['Vol_Mult']:.2f}x", f"RV20: {latest['RV20']:.1f}% (Max 1.0x)")
-    c2.metric("Tranche 2 Undercut Level", t2_price, t2_sub)
-    c3.metric("GVZ / 50-DMA Ratio", f"{latest['GVZ_Ratio']:.2f}x", f"GVRP: {latest['GVRP']:+.1f} (Arm >= 1.25x / +4)")
+    c1.metric(
+        "Vol-Target Size (15%/RV20)",
+        f"{latest['Vol_Mult']:.2f}x",
+        f"RV20: {latest['RV20']:.1f}% (Max 1.0x)",
+        delta_color="off",
+    )
+    if t2_price is not None:
+        c2.metric("Tranche 2 Undercut Level", t2_price, t2_sub, delta_color="off")
+    else:
+        dist_200 = latest["GLD_200D_Pct"]
+        c2.metric(
+            "GLD vs. 200-DMA",
+            f"{dist_200:+.1f}%",
+            f"200-DMA: ${latest['SMA200']:.2f} (No Active 5d T1)",
+            delta_color="off",
+        )
+    c3.metric(
+        "GVZ / 50-DMA Ratio",
+        f"{latest['GVZ_Ratio']:.2f}x",
+        f"GVRP: {latest['GVRP']:+.1f} (Arm >= 1.25x / +4)",
+        delta_color="normal" if (latest["GVZ_Ratio"] >= 1.25 and latest["GVRP"] >= 4.0) else "off",
+    )
     horizon_lbl = "42d Bull / Core Hold" if bool(latest["GLD_Above_200D"]) else "21d Tactical Bounce"
-    c4.metric("Secular Regime Horizon", horizon_lbl, "Risk: 50/50 Tranche (No -8% SL)")
+    c4.metric(
+        "Secular Regime Horizon",
+        horizon_lbl,
+        "Risk: 50/50 Tranche (No -8% SL)",
+        delta_color="off",
+    )
 
     # --------------------------------------------------------------------------
-    # BLOCK 3: 3-LIGHT SECULAR LOCK-IN STRIP
+    # BLOCK 3: 3-LIGHT SECULAR LOCK-IN STRIP (WITH LIVE VALUES)
     # --------------------------------------------------------------------------
     st.markdown("### Secular Lock-In Strip (Hold Confirmation)")
     l1, l2, l3 = st.columns(3)
-    l1.markdown(f"{'🟢' if bool(latest['TIP_Up5d']) else '⚪'} **TIP Up 5d** *(Real Yields Easing — 12.65 PF)*")
-    l2.markdown(f"{'🟢' if bool(latest['GDX_GLD_Up']) else '⚪'} **GDX / GLD Up** *(Miners Leading — 2.10 PF)*")
-    l3.markdown(f"{'🟢' if bool(latest['GLD_Above_200D']) else '⚪'} **GLD Above 200-DMA** *(Secular Trend Reclaimed — 4.76 PF)*")
+    l1.markdown(
+        f"{'🟢' if bool(latest['TIP_Up5d']) else '⚪'} **TIP Up 5d** (`{latest['TIP_5d_Pct']:+.2f}%`) "
+        f"*(Real Yields Easing — 12.65 PF)*"
+    )
+    l2.markdown(
+        f"{'🟢' if bool(latest['GDX_GLD_Up']) else '⚪'} **GDX / GLD Up** (`{latest['GDX_GLD_1d_Pct']:+.2f}%`) "
+        f"*(Miners Leading — 2.10 PF)*"
+    )
+    l3.markdown(
+        f"{'🟢' if bool(latest['GLD_Above_200D']) else '⚪'} **GLD Above 200-DMA** (`{latest['GLD_200D_Pct']:+.1f}%`) "
+        f"*(Secular Trend Reclaimed — 4.76 PF)*"
+    )
 
     # Interactive Chart (3-Year Default)
     lookback = st.slider("Gold Chart Window (Years)", min_value=1, max_value=15, value=3, key="gold_lookback")
@@ -247,7 +298,26 @@ def render_gold_tab():
                 marker=dict(color=color, symbol=sym, size=10, line=dict(width=1, color="#111827"))
             ), row=1, col=1)
 
-    fig.add_trace(go.Scatter(x=plot_df.index, y=plot_df["GVZ_Ratio"], name="GVZ / 50-DMA", line=dict(color="#F43F5E", width=1.3)), row=2, col=1)
+    fig.add_trace(go.Scatter(
+        x=plot_df.index,
+        y=plot_df["GVZ_Ratio"],
+        name="GVZ / 50-DMA",
+        line=dict(color="#F43F5E", width=1.3),
+        customdata=np.stack([plot_df["GVRP"].fillna(np.nan), plot_df["RV20"].fillna(np.nan)], axis=-1),
+        hovertemplate="<b>%{x|%Y-%m-%d}</b><br>GVZ/50D: %{y:.2f}x<br>GVRP: %{customdata[0]:+.1f}<br>RV20: %{customdata[1]:.1f}%<extra></extra>",
+    ), row=2, col=1)
+
+    flush_pts = plot_df[plot_df["GVZ_Flush_Zone"].fillna(False)]
+    if not flush_pts.empty:
+        fig.add_trace(go.Scatter(
+            x=flush_pts.index,
+            y=flush_pts["GVZ_Ratio"],
+            mode="markers",
+            name="GVZ >= 1.25x & GVRP >= 4",
+            marker=dict(color="#F59E0B", size=5),
+            hoverinfo="skip",
+        ), row=2, col=1)
+
     fig.add_hline(y=1.25, line_dash="dash", line_color="#F59E0B", annotation_text="1.25x Flush", row=2, col=1)
     fig.update_layout(template="plotly_dark", height=580, margin=dict(l=10, r=10, t=35, b=10), legend=dict(orientation="h", y=1.02))
     fig.update_yaxes(title_text="GLD ($)", row=1, col=1)
@@ -255,7 +325,7 @@ def render_gold_tab():
     st.plotly_chart(fig, width="stretch")
 
     # Collapsed Signal Audit & Glossary Expander (2008–Present, t+1 Open - 10 bps)
-    with st.expander("Signal Audit & Glossary (2008–Present, t+1 Open - 10 bps)"):
+    with st.expander("Signal Audit & Glossary (2008–Present, t+1 Open - 10 bps)", expanded=False):
         g_sig = st.selectbox("Audit Gold Signal", options=list(GOLD_SIGNAL_GLOSSARY.keys()), key="gold_audit_pick")
         st.markdown(f"**Role:** {GOLD_SIGNAL_GLOSSARY[g_sig]['role']} | **Rules:** {GOLD_SIGNAL_GLOSSARY[g_sig]['rules']}")
 
@@ -284,7 +354,7 @@ def render_gold_tab():
         st.dataframe(g_gloss, width="stretch", hide_index=True)
 
     # Collapsed Historical Secular Bottoms Reference (Raw Data Only — No Scores/Buckets)
-    with st.expander("Historical Secular Bottoms Reference (1976–2022)"):
+    with st.expander("Historical Secular Bottoms Reference (1976–2022)", expanded=False):
         hist_df = pd.DataFrame([
             {"Secular Bottom": "Aug 1976", "Peak-to-Trough Drawdown": "-47%", "Months to Reclaim 200-DMA": "~4 mo", "Macro Backdrop": "Post-1974 recession deflation scare before late-70s stagflation wave"},
             {"Secular Bottom": "Jun 1982", "Peak-to-Trough Drawdown": "-65%", "Months to Reclaim 200-DMA": "~3 mo", "Macro Backdrop": "Volcker peak real rates & Latin American debt crisis pivot"},
@@ -298,5 +368,5 @@ def render_gold_tab():
 
 
 if __name__ == "__main__":
-    st.set_page_config(page_title="Gold Secular-Entry Engine v2.1", layout="wide")
+    st.set_page_config(page_title="Gold Secular-Entry Engine v2.2", layout="wide")
     render_gold_tab()
