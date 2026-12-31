@@ -733,22 +733,25 @@ def build_sleeve_signal_chart(
 # MAIN STREAMLIT TAB RENDERER
 # ==============================================================================
 def render_portfolio_engine_tab():
-    st.header("Multi-Asset Systematic Portfolio Engine — Prod v2.4 (50/15/25/10)")
-    st.caption(
-        "Prod v2.4: 50% QQQ CleanStack (+v2.2 IWM/SPY Breadth, v2.3 2% 200D Exit Buf & v4.2 CapEx Gate) | "
-        "15% GLD Monthly 2-of-3 + Vol_Mult | 25% ZROZ v2.4 (15%/RV20 Vol-Tgt + RV20>=18% IBS) | 10% DBMF — 100% Capped Recycle"
-    )
-
-    cap_presets = {
-        "65 / 45 / 35 / 30 (Default — 27-Yr Winner)": (0.65, 0.45, 0.35, 0.30),
-        "70 / 60 / 35 / 30 (Aggressive Modern)":      (0.70, 0.60, 0.35, 0.30),
-        "60 / 45 / 35 / 30 (Conservative)":           (0.60, 0.45, 0.35, 0.30),
+    weight_presets = {
+        "50/15/25/10 | 65/45/35/30 Caps (Default — All-Weather Plateau)": (
+            (0.50, 0.15, 0.25, 0.10),
+            (0.65, 0.45, 0.35, 0.30),
+        ),
+        "55/15/20/10 | 70/45/35/30 Caps (Aggressive — Optimized for Secular Bulls)": (
+            (0.55, 0.15, 0.20, 0.10),
+            (0.70, 0.45, 0.35, 0.30),
+        ),
+        "50/15/25/10 | 60/45/35/30 Caps (Conservative)": (
+            (0.50, 0.15, 0.25, 0.10),
+            (0.60, 0.45, 0.35, 0.30),
+        ),
     }
 
     with st.expander("Strategy Parameters, Account Sizing & Current Holdings", expanded=False):
-        c1, c2, c3, c4 = st.columns(4)
+        c1, c2, c3, c4 = st.columns([1.0, 1.8, 1.0, 1.0])
         acct_size = c1.number_input("Account Size ($)", min_value=1000, value=100000, step=5000)
-        cap_choice = c2.selectbox("Cap Profile (Q / G / Z / MF)", list(cap_presets.keys()), index=0)
+        profile_choice = c2.selectbox("Allocation & Cap Profile (Q / G / Z / MF)", list(weight_presets.keys()), index=0)
         drift_band = c3.slider("No-Trade Drift Band (%)", 0.0, 10.0, 5.0, 0.5)
         rec_pct = c4.select_slider("Idle Cash Recycle %", options=[0, 25, 50, 75, 100], value=100) / 100.0
 
@@ -765,9 +768,22 @@ def render_portfolio_engine_tab():
         for idx, tkr in enumerate(["QLD", "QQQ", "PSQ", "GLD", "ZROZ", "DBMF", "SGOV"]):
             cur_shares[tkr] = h_cols[idx].number_input(f"{tkr} Sh", min_value=0.0, value=0.0, step=1.0, format="%.2f")
 
+    base_w, caps = weight_presets[profile_choice]
+    w_str = "/".join(str(int(w * 100)) for w in base_w)
+
+    st.header(f"Multi-Asset Systematic Portfolio Engine — Prod v2.4 ({w_str})")
+    st.caption(
+        f"Prod v2.4: {int(base_w[0]*100)}% QQQ CleanStack (+v2.2 IWM/SPY Breadth, v2.3 2% 200D Exit Buf & v4.2 CapEx Gate) | "
+        f"{int(base_w[1]*100)}% GLD Monthly 2-of-3 + Vol_Mult | {int(base_w[2]*100)}% ZROZ v2.4 (15%/RV20 Vol-Tgt + RV20>=18% IBS) | "
+        f"{int(base_w[3]*100)}% DBMF — {int(rec_pct*100)}% Capped Recycle"
+    )
+    if base_w[0] >= 0.55:
+        st.info(
+            "**Secular Bull Preset Active (`55/15/20/10` @ `70%` Q Cap):** Optimized for secular bull compounding "
+            "(+1.0% to +2.6%/yr CAGR in 2010+/2020+), with ~1.3%–3.8% deeper drawdown risk during secular busts (1929–45, 2000–09)."
+        )
+
     df_real, df_ext, sgov_px = load_all_market_data()
-    base_w = (0.50, 0.15, 0.25, 0.10)
-    caps = cap_presets[cap_choice]
 
     # Live EOD Order Ticket ALWAYS uses pure Real ETFs
     hist_real, diag = run_portfolio_engine(
