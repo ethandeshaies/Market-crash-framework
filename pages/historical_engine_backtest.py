@@ -25,6 +25,16 @@ class _NYSECal(AbstractHolidayCalendar):
 
 _NYSE_BDAY = CustomBusinessDay(calendar=_NYSECal())
 
+# Realistic per-asset one-way friction (bps: spread + EOD close timing drift)
+_SLIP_V24 = {
+    "QQQ": 3.0,
+    "QLD": 6.0,
+    "GLD": 3.0,
+    "ZROZ": 10.0,
+    "DBMF": 6.0,
+    "SGOV": 1.0,
+}
+
 def _recycle_row(raw_w, recycle_pct, caps):
     if recycle_pct <= 0.0 or raw_w.sum() <= 1e-9:
         return raw_w.copy()
@@ -40,8 +50,11 @@ def _recycle_row(raw_w, recycle_pct, caps):
         idle = max(0.0, idle - add.sum())
     return wt
 
-@st.cache_data(ttl=86400, show_spinner="Building 1929–Present synthetic backtest (Ken French + Shiller + Yahoo)...")
-def run_century_backtest_1929():
+@st.cache_data(ttl=86400, show_spinner="Building 1929–Present Prod v2.4 synthetic backtest (Ken French + Shiller + Yahoo)...")
+def run_century_backtest_1929(
+    base_w=(0.50, 0.15, 0.25, 0.10),
+    caps=(0.65, 0.45, 0.35, 0.30),
+):
     # 1. Ken French Daily (1926+)
     kf_url = "https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/ftp/F-F_Research_Data_Factors_daily_CSV.zip"
     req = urllib.request.Request(kf_url, headers={"User-Agent": "Mozilla/5.0"})
@@ -70,8 +83,11 @@ def run_century_backtest_1929():
     gh_gold["Date"] = pd.to_datetime(gh_gold["Date"]) + pd.offsets.MonthEnd(0)
     gh_gold_s = gh_gold.set_index("Date")["Price"].dropna()
 
-    # 3. Yahoo Finance (1962–Present)
-    tickers = ["^GSPC", "^IXIC", "^NDX", "QQQ", "QLD", "GLD", "GC=F", "VUSTX", "TLT", "ZROZ", "AQMIX", "DBMF", "^IRX", "^TNX"]
+    # 3. Yahoo Finance (1962–Present) — includes SPY, IWM, ^RUT for v2.2 Breadth Gate
+    tickers = [
+        "^GSPC", "^IXIC", "^NDX", "^RUT", "SPY", "IWM", "QQQ", "QLD",
+        "GLD", "GC=F", "VUSTX", "TLT", "ZROZ", "AQMIX", "DBMF", "^IRX", "^TNX",
+    ]
     yf_raw = yf.download(tickers, start="1962-01-01", auto_adjust=True, progress=False)["Close"].copy()
     yf_raw.index = pd.to_datetime(yf_raw.index).tz_localize(None).normalize()
 
@@ -115,17 +131,40 @@ def run_century_backtest_1929():
     r_mf_syn = (trend_sig * w_ts * tsmom_assets.sub(rf_s, axis=0)).sum(axis=1) + rf_s - (0.0085 / 252.0)
     r_mf = yf_c["DBMF"].pct_change(fill_method=None).combine_first(yf_c["AQMIX"].pct_change(fill_method=None)).combine_first(r_mf_syn).fillna(rf_s)
 
-    # 4. Core 50/15/25/10 Engine
+    # [v2.2] Small-cap breadth ratio (IWM/SPY -> ^RUT/^GSPC from 1987+)
+    breadth_63d = (yf_c["IWM"] / yf_c["SPY"]).pct_change(63, fill_method=None).combine_first(
+        (yf_c["^RUT"] / yf_c["^GSPC"]).pct_change(63, fill_method=None)
+    )
+
+    # 4. Core Prod v2.4 Engine
     n_b, w_warm = len(days), 252
     q_px, g_px, z_px = (1.0 + r_qqq).cumprod() * 100.0, (1.0 + r_gld).cumprod() * 100.0, (1.0 + r_zroz).cumprod() * 100.0
 
-    q_bull = (q_px > q_px.rolling(200).mean()).fillna(False).values
+    # Sleeve 1: [v2.3] Asymmetric 2.0% 200D Exit Buffer + [v2.2] Breadth Gate
+    q_c = q_px.values
+    q_sma50 = q_px.rolling(50).mean().values
+    q_sma200 = q_px.rolling(200).mean().values
+    q_bull = np.zeros(n_b, dtype=bool)
+    in_bull = False
+    for i in range(200, n_b):
+        if np.isnan(q_sma200[i]):
+            in_bull = False
+        elif in_bull:
+            if q_c[i] < q_sma200[i] * 0.98:
+                in_bull = False
+        elif q_c[i] > q_sma200[i]:
+            in_bull = True
+        q_bull[i] = in_bull
+
+    v22_cash = np.where(np.isnan(q_sma50), False, q_c < q_sma50) & (breadth_63d < -0.05).fillna(False).values
     q_hvol = (r_qqq.rolling(20).std() * np.sqrt(252) > 0.25).fillna(False).values
-    q_state_held = np.roll(np.where(q_bull, np.where(q_hvol, 1, 2), 0), 1); q_state_held[0] = 0
+    q_state_eod = np.where(q_bull, np.where(v22_cash, 0, np.where(q_hvol, 1, 2)), 0)
+    q_state_held = np.roll(q_state_eod, 1); q_state_held[0] = 0
     r_q_act = np.where(q_state_held == 2, r_qld.values, np.where(q_state_held == 1, r_qqq.values, 0.0))
     e_q = (q_state_held != 0).astype(float)
     q_int_sw = ((np.diff(q_state_held, prepend=q_state_held[0]) != 0) & (q_state_held != 0)).astype(float)
 
+    # Sleeve 2: Gold (Monthly 2-of-3 + 15%/RV20 Vol-Targeting)
     g_c, g_s210 = g_px.values, g_px.rolling(210).mean().values
     g_r126, g_r252 = g_px.pct_change(126, fill_method=None).values, g_px.pct_change(252, fill_method=None).values
     g_rv20 = (r_gld.rolling(20).std() * np.sqrt(252) * 100.0).values
@@ -139,33 +178,48 @@ def run_century_backtest_1929():
             cur_g = (1.0 if votes >= 2.0 else 0.0) * vm
         e_g[i] = cur_g
 
+    # Sleeve 3: [v2.4] ZROZ Monthly 210D SMA x 15%/RV20 Vol-Targeting + Last 5d Flow
     cal = pd.date_range(days[0], days[-1] + pd.offsets.MonthEnd(2), freq=_NYSE_BDAY)
     rem_cal = pd.Series(cal, index=cal).groupby([cal.year, cal.month]).cumcount(ascending=False) + 1
     rem_days_arr = rem_cal.reindex(days, method="bfill").fillna(99).values
     z_c, z_s210 = z_px.values, z_px.rolling(210).mean().values
+    z_rv20 = (r_zroz.rolling(20).std() * np.sqrt(252) * 100.0).values
     z_anc = np.zeros(n_b); cur_z = 0.0
     for i in range(w_warm, n_b):
         if days[i].month != days[i - 1].month and not np.isnan(z_s210[i - 1]):
-            cur_z = float(z_c[i - 1] > z_s210[i - 1])
+            z_vm = float(np.clip(15.0 / z_rv20[i - 1], 0.25, 1.00)) if (z_rv20[i - 1] > 0 and not np.isnan(z_rv20[i - 1])) else 1.0
+            cur_z = float(z_c[i - 1] > z_s210[i - 1]) * z_vm
         z_anc[i] = cur_z
     e_z = np.where(rem_days_arr <= 5, 1.0, z_anc)
 
-    bw, cap_arr = np.array([0.50, 0.15, 0.25, 0.10]), np.array([0.65, 0.45, 0.35, 0.30])
+    bw, cap_arr = np.array(base_w, dtype=float), np.array(caps, dtype=float)
     W = np.zeros((n_b, 4))
     for i in range(w_warm, n_b):
         W[i] = _recycle_row(np.array([bw[0] * e_q[i], bw[1] * e_g[i], bw[2] * e_z[i], bw[3] * 1.0]), 1.00, cap_arr)
 
+    # Realistic Per-Asset Execution Friction
+    q_bps = np.where(q_state_held == 2, _SLIP_V24["QLD"], np.where(q_state_held == 1, _SLIP_V24["QQQ"], _SLIP_V24["SGOV"]))
+    q_bps_prev = np.roll(q_bps, 1); q_bps_prev[0] = q_bps[0]
     dW = np.abs(np.diff(W, axis=0, prepend=W[0:1]))
-    cost = (dW.sum(axis=1) * 5.0 / 10000.0) + (q_int_sw * W[:, 0] * 10.0 / 10000.0)
     cash_w = np.maximum(0.0, 1.0 - W.sum(axis=1))
+    dCash = np.abs(np.diff(cash_w, prepend=cash_w[0]))
+    cost = (
+        dW[:, 0] * q_bps + q_int_sw * W[:, 0] * (q_bps + q_bps_prev)
+        + dW[:, 1] * _SLIP_V24["GLD"]
+        + dW[:, 2] * _SLIP_V24["ZROZ"]
+        + dW[:, 3] * _SLIP_V24["DBMF"]
+        + dCash * _SLIP_V24["SGOV"]
+    ) / 10000.0
+
     port_ret = (W[:, 0] * r_q_act) + (W[:, 1] * r_gld.values) + (W[:, 2] * r_zroz.values) + (W[:, 3] * r_mf.values) + (cash_w * rf_s.values) - cost
 
+    w_lbl = f"Prod v2.4 Core ({'/'.join(str(int(w*100)) for w in base_w)})"
     df_ret = pd.DataFrame({
-        "Core 50/15/25/10": pd.Series(port_ret, index=days),
+        w_lbl: pd.Series(port_ret, index=days),
         "Equity Buy & Hold": r_qqq,
         "60/40 Benchmark": 0.60 * r_mkt_kf + 0.40 * r_10y,
     }).loc["1929-01-01":]
-    return df_ret, rf_s.loc["1929-01-01":]
+    return df_ret, rf_s.loc["1929-01-01":], w_lbl
 
 def _era_metrics(df_rets, rf_series):
     rows = []
@@ -183,36 +237,44 @@ def _era_metrics(df_rets, rf_series):
     return pd.DataFrame(rows)
 
 def render_century_backtest():
-    st.subheader("1929–Present Synthetic Core Stress Test")
+    st.subheader("1929–Present Synthetic Core Stress Test (Prod v2.4)")
 
     st.warning(
         "**Synthetic Historical Backtest Disclaimer:** Pre-ETF performance (1929–2019) is a hypothetical, "
-        "synthetic reconstruction of the **core 50/15/25/10 trend & vol-targeting engine only**. "
+        "synthetic reconstruction of the **Prod v2.4 core trend, breadth & vol-targeting engine only**. "
         "It is intended for regime stress-testing—not as a guarantee of live returns."
     )
 
     with st.expander("Methodology, Proxies & Known Limitations (Read Before Interpreting)", expanded=False):
         st.markdown("""
-        * **Core Engine Only:** Excludes modern options-tape and intraday overlays (`v4.2` CapEx Gate, `Bot_VIX_T1`, post-OpEx shorts, and `Z_IBS`) because intraday OHLC and VIX data did not exist prior to 1962–1990.
+        * **Prod v2.4 Core Upgrades Included:** Asymmetric **`2.0%` 200D SMA exit buffer** (`v2.3`), **`IWM/SPY` (`^RUT/^GSPC` 1987+) small-cap breadth gate** (`v2.2`), **`ZROZ` `15% / RV20` vol-targeting** (`v2.4`), and realistic per-asset execution friction (`3–10 bps`).
+        * **Tactical Overlays Excluded:** Excludes modern options-tape and intraday overlays (`v4.2` CapEx Gate, `Bot_VIX_T1`, post-OpEx shorts, and vol-gated `Z_IBS`) because intraday OHLC and VIX data did not exist prior to 1962–1990.
         * **Gold Forced to 0% Before Aug 15, 1971:** U.S. private gold bullion ownership was restricted under Executive Order 6102 (1933–1974) and pegged at $20.67–$35/oz. The 15% Gold sleeve sits at `0%` pre-1971 and is automatically redistributed via 100% idle cash recycling into active sleeves and T-bills.
         * **Synthetic Sleeve Proxies:**
           * *Equities:* `QQQ` $\\leftarrow$ `^NDX` (1985) $\\leftarrow$ `^IXIC` (1971) $\\leftarrow$ Ken French Daily Total U.S. Market (1926). Synthetic `2x QLD` modeled at `2x Return - RF - 0.95%/yr` (excludes real-world swap spreads).
           * *Bonds (`ZROZ`):* `ZROZ` $\\leftarrow$ `1.55x TLT` $\\leftarrow$ `1.75x VUSTX` $\\leftarrow$ synthetic 25Y zero-coupon duration/convexity from `^TNX` (1962) and interpolated monthly Shiller 10Y yields (1926–1962).
           * *Gold (`GLD`):* `GLD` $\\leftarrow$ `GC=F` $\\leftarrow$ interpolated monthly spot gold (1971–2000). Linear interpolation smooths daily pre-2000 volatility.
           * *Managed Futures (`DBMF`):* `DBMF` $\\leftarrow$ `AQMIX` (2010) $\\leftarrow$ 3-asset 12M TSMOM (Equities, 10Y Bonds, post-1971 Gold) vol-targeted to ~7% per market + T-bill collateral minus `0.85%/yr`.
-        * **Tax & Execution Assumptions:** Assumes tax-advantaged execution (e.g., Roth IRA) and 5–10 bps turnover friction; does not model pre-ETF liquidity constraints or U.S. equity survivorship bias.
+        * **Tax & Execution Assumptions:** Assumes tax-advantaged execution (e.g., Roth IRA) and per-asset one-way friction (`QQQ/GLD: 3 bps`, `QLD/DBMF: 6 bps`, `ZROZ: 10 bps`, `SGOV: 1 bp`).
         """)
+
+    presets = {
+        "50/15/25/10 | 65/45/35/30 Caps (Default — All-Weather)": ((0.50, 0.15, 0.25, 0.10), (0.65, 0.45, 0.35, 0.30)),
+        "55/15/20/10 | 70/45/35/30 Caps (Aggressive — Secular Bulls)": ((0.55, 0.15, 0.20, 0.10), (0.70, 0.45, 0.35, 0.30)),
+    }
+    choice = st.selectbox("Core Allocation Preset", list(presets.keys()), index=0)
+    base_w, caps = presets[choice]
 
     if not st.checkbox("Load 1929–Present Backtest (Downloads Ken French + Shiller)", value=False):
         return
 
-    df_ret, rf_s = run_century_backtest_1929()
+    df_ret, rf_s, w_lbl = run_century_backtest_1929(base_w=base_w, caps=caps)
 
     # Log-Scale Equity Curve
     eq = (1.0 + df_ret).cumprod()
     fig = go.Figure()
-    for col, color in [("Core 50/15/25/10", "#00d4aa"), ("Equity Buy & Hold", "#ff6b6b"), ("60/40 Benchmark", "#8b949e")]:
-        fig.add_trace(go.Scatter(x=eq.index, y=eq[col], name=col, line=dict(color=color, width=2 if col == "Core 50/15/25/10" else 1.3)))
+    for col, color in [(w_lbl, "#00d4aa"), ("Equity Buy & Hold", "#ff6b6b"), ("60/40 Benchmark", "#8b949e")]:
+        fig.add_trace(go.Scatter(x=eq.index, y=eq[col], name=col, line=dict(color=color, width=2 if col == w_lbl else 1.3)))
     fig.update_layout(
         title="Growth of $1 (1929–Present, Log Scale)",
         yaxis_type="log", yaxis_title="Cumulative Value ($)",
@@ -232,4 +294,5 @@ def render_century_backtest():
     for title, s_dt, e_dt in eras:
         st.markdown(f"**{title}**")
         st.dataframe(_era_metrics(df_ret.loc[s_dt:e_dt], rf_s.loc[s_dt:e_dt]), use_container_width=True, hide_index=True)
+
 render_century_backtest()
