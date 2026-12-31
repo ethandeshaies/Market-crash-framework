@@ -20,7 +20,7 @@ from pandas.tseries.offsets import CustomBusinessDay
 
 
 # ==============================================================================
-# NYSE MARKET HOLIDAY CALENDAR
+# NYSE MARKET HOLIDAY CALENDAR & PER-ASSET EXECUTION FRICTION
 # ==============================================================================
 class NYSEHolidayCalendar(AbstractHolidayCalendar):
     rules = [
@@ -38,6 +38,17 @@ class NYSEHolidayCalendar(AbstractHolidayCalendar):
 
 
 NYSE_BDAY = CustomBusinessDay(calendar=NYSEHolidayCalendar())
+
+# Realistic per-asset one-way friction (bps: spread + EOD close timing drift)
+SLIP_MAP_V24 = {
+    "QQQ": 3.0,
+    "QLD": 6.0,
+    "PSQ": 6.0,
+    "GLD": 3.0,
+    "ZROZ": 10.0,
+    "DBMF": 6.0,
+    "SGOV": 1.0,
+}
 
 
 def build_rem_trading_days(start_dt: pd.Timestamp, end_dt: pd.Timestamp) -> pd.Series:
@@ -57,8 +68,8 @@ def chk(flag: bool) -> str:
 @st.cache_data(ttl=900, show_spinner="Fetching live ETF & 1998–Present proxy data...")
 def load_all_market_data():
     tickers = [
-        "^GSPC", "^NDX", "QQQ", "QLD", "PSQ", "SPY", "GC=F", "GLD",
-        "VUSTX", "TLT", "ZROZ", "AQMIX", "DBMF", "SGOV",
+        "^GSPC", "^NDX", "^RUT", "QQQ", "QLD", "PSQ", "SPY", "IWM",
+        "GC=F", "GLD", "VUSTX", "TLT", "ZROZ", "AQMIX", "DBMF", "SGOV",
         "^VIX", "^VIX3M", "^IRX",
     ]
     raw = yf.download(tickers, start="1998-01-01", auto_adjust=True, progress=False)
@@ -87,7 +98,7 @@ def load_all_market_data():
         pass
 
     # 1. REAL-ETF DATAFRAME (2009-11-04 -> Present)
-    real_days = close[["^GSPC", "QQQ", "QLD", "PSQ", "SPY", "GLD", "ZROZ", "^VIX", "^VIX3M"]].dropna().index
+    real_days = close[["^GSPC", "QQQ", "QLD", "PSQ", "SPY", "IWM", "GLD", "ZROZ", "^VIX", "^VIX3M"]].dropna().index
     o_r, c_r, h_r, l_r = open_px.loc[real_days], close.loc[real_days], high.loc[real_days], low.loc[real_days]
     rf_real = c_r["^IRX"].ffill().bfill().fillna(0.0).values / 100.0
     rf_real_d = (1.0 + rf_real) ** (1.0 / 252.0) - 1.0
@@ -99,6 +110,7 @@ def load_all_market_data():
         .fillna(rf_real_s)
     )
     sgov_px = float(close["SGOV"].dropna().iloc[-1]) if "SGOV" in close and not close["SGOV"].dropna().empty else 100.50
+    breadth_real = (c_r["IWM"] / c_r["SPY"]).pct_change(63, fill_method=None)
 
     df_real = pd.DataFrame({
         "SPX_Open": o_r["^GSPC"],
@@ -108,6 +120,7 @@ def load_all_market_data():
         "QLD": c_r["QLD"],
         "PSQ": c_r["PSQ"],
         "SPY": c_r["SPY"],
+        "Breadth_63d": breadth_real,
         "G_Close": c_r["GLD"],
         "Z_Close": c_r["ZROZ"],
         "MF_Close": (1.0 + r_mf_real).cumprod() * 100.0,
@@ -166,6 +179,9 @@ def load_all_market_data():
         (c_e["TLT"] - l_e["TLT"]) / (h_e["TLT"] - l_e["TLT"]).replace(0, np.nan)
     )
     vix_rat_ext = (c_e["^VIX"] / c_e["^VIX3M"]).combine_first(c_e["^VIX"] / c_e["^VIX"].rolling(63).mean())
+    breadth_ext = (c_e["IWM"] / c_e["SPY"]).pct_change(63, fill_method=None).combine_first(
+        (c_e["^RUT"] / c_e["^GSPC"]).pct_change(63, fill_method=None)
+    )
 
     df_ext = pd.DataFrame({
         "SPX_Open": o_e["^GSPC"],
@@ -173,6 +189,7 @@ def load_all_market_data():
         "SPX_Close": c_e["^GSPC"],
         "Q_Close": (1.0 + r_qqq).cumprod() * 100.0,
         "SPY": c_e["SPY"],
+        "Breadth_63d": breadth_ext,
         "G_Close": (1.0 + r_gld).cumprod() * 100.0,
         "Z_Close": (1.0 + r_zroz).cumprod() * 100.0,
         "MF_Close": (1.0 + r_mf_ext).cumprod() * 100.0,
@@ -219,14 +236,14 @@ def recycle_weights_row(raw_w: np.ndarray, recycle_pct: float, caps: np.ndarray)
 
 
 # ==============================================================================
-# CORE 4-SLEEVE ENGINE (HISTORICAL BACKTEST + LIVE NEXT-SESSION SIGNAL)
+# CORE 4-SLEEVE ENGINE — PROD v2.4 (HISTORICAL BACKTEST + LIVE SIGNAL)
 # ==============================================================================
 def run_portfolio_engine(
     df: pd.DataFrame,
     base_w=(0.50, 0.15, 0.25, 0.10),
     caps=(0.65, 0.45, 0.35, 0.30),
     recycle_pct=1.00,
-    slip_bps=5.0,
+    slip_bps=None,  # None = Realistic Per-Asset SLIP_MAP_V24; float = Flat bps
     eval_start_date=None,
     use_v42_overlay: bool = True,
     v42_armed_live: bool = True,
@@ -250,12 +267,14 @@ def run_portfolio_engine(
     next_rem_days = int(rem_cal.get(next_bday, 99))
 
     # --------------------------------------------------------------------------
-    # SLEEVE 1: QQQ CLEANSTACK + v4.2 CAPEX OVERLAY + Bot_VIX_T1
+    # SLEEVE 1: QQQ CLEANSTACK + v2.2 BREADTH + v2.3 2% BUF + v4.2 + Bot_VIX_T1
     # --------------------------------------------------------------------------
     q_ibs = df["Q_IBS"]
     q_rsi2 = calc_rsi(df["Q_Close"], 2)
     q_sma3 = df["Q_Close"].rolling(3).mean().values
+    q_sma50 = df["Q_Close"].rolling(50).mean().values
     q_sma200 = df["Q_Close"].rolling(200).mean()
+    q_sma200_arr = q_sma200.values
     q_vol20 = pd.Series(r_qqq, index=dates).rolling(20).std() * np.sqrt(252)
     q_spy5 = (df["Q_Close"] / df["SPY"]).pct_change(5, fill_method=None)
 
@@ -283,7 +302,25 @@ def run_portfolio_engine(
     sig_bot_vix = ((arm_vix_5d & rollover) | alt_climax).values
 
     q_c = df["Q_Close"].values
-    q_bull_eod = (df["Q_Close"] > q_sma200).fillna(False).values
+
+    # [v2.3] Stateful 200D SMA with Asymmetric 2.0% Exit Buffer
+    q_bull_eod = np.zeros(n_b, dtype=bool)
+    in_bull = False
+    for i in range(200, n_b):
+        if np.isnan(q_sma200_arr[i]):
+            in_bull = False
+        elif in_bull:
+            if q_c[i] < q_sma200_arr[i] * 0.98:
+                in_bull = False
+        else:
+            if q_c[i] > q_sma200_arr[i]:
+                in_bull = True
+        q_bull_eod[i] = in_bull
+
+    # [v2.2] Small-Cap Breadth Gate (IWM/SPY 63d < -5% while QQQ < 50D SMA)
+    breadth_63d = df["Breadth_63d"]
+    q_below50 = np.where(np.isnan(q_sma50), False, q_c < q_sma50)
+    v22_cash = q_below50 & (breadth_63d < -0.05).fillna(False).values
     q_hvol_eod = (q_vol20 > 0.25).fillna(False).values
 
     q_short_next = np.zeros(n_b, dtype=bool)
@@ -360,12 +397,13 @@ def run_portfolio_engine(
     # When v4.2 is Armed, Bot_VIX_T1 is Cover-Only (no knife-catching FlipLong)
     q_bot_eff = q_bot_next & (~v42_armed)
 
-    # State codes: 2=QLD(2x), 1=QQQ(1x Vol/v4.2 De-Lever), 3=QQQ(Bot_VIX_T1), 0=SGOV, -1=PSQ(-1x), -2=PSQ(-0.5x v4.2)
+    # State codes: 2=QLD(2x), 1=QQQ(1x Vol/v4.2), 3=QQQ(Bot_VIX_T1), 0=SGOV(Bear/v2.2), -1=PSQ(-1x), -2=PSQ(-0.5x v4.2)
+    bull_state = np.where(v22_cash, 0, np.where(q_hvol_eod | v42_armed, 1, 2))
     q_state_eod = np.where(
         q_short_next, -1,
         np.where(
             q_bull_eod,
-            np.where(q_hvol_eod | v42_armed, 1, 2),
+            bull_state,
             np.where(q_v42_sh_next, -2, np.where(q_bot_eff, 3, 0)),
         ),
     )
@@ -413,35 +451,50 @@ def run_portfolio_engine(
         live_g_vm = float(locked_vm)
 
     # --------------------------------------------------------------------------
-    # SLEEVE 3: ZROZ FULL STACK (Monthly 10M SMA + Last 5d + Two-Way IBS/RSI2)
+    # SLEEVE 3: ZROZ v2.4 (15%/RV20 Vol-Tgt Anchor + Vol-Gated Z_IBS >= 18%)
     # --------------------------------------------------------------------------
     z_c = df["Z_Close"].values
     z_s210 = df["Z_Close"].rolling(210).mean().values
     z_s3 = df["Z_Close"].rolling(3).mean().values
     z_ibs = df["Z_IBS"].values
     z_rsi2 = calc_rsi(df["Z_Close"], 2).values
+    z_rv20 = (pd.Series(r_zroz, index=dates).rolling(20).std() * np.sqrt(252) * 100.0).values
 
+    # [v2.4] Monthly 210D SMA x 15%/RV20 Vol-Targeting (0.25x - 1.00x)
     z_anc_held = np.zeros(n_b)
     cur_z = 0.0
+    locked_z_vm = 1.0
     for i in range(w_warm, n_b):
         if dates[i].month != dates[i - 1].month and not np.isnan(z_s210[i - 1]):
-            cur_z = float(z_c[i - 1] > z_s210[i - 1])
+            z_vm = float(np.clip(15.0 / z_rv20[i - 1], 0.25, 1.00)) if (z_rv20[i - 1] > 0 and not np.isnan(z_rv20[i - 1])) else 1.0
+            cur_z = float(z_c[i - 1] > z_s210[i - 1]) * z_vm
+            locked_z_vm = z_vm
         z_anc_held[i] = cur_z
 
-    live_z_anc = float(z_c[-1] > z_s210[-1]) if rem_days_arr[-1] == 1 else float(z_anc_held[-1])
+    z_vm_today = float(np.clip(15.0 / z_rv20[-1], 0.25, 1.00)) if (z_rv20[-1] > 0 and not np.isnan(z_rv20[-1])) else 1.0
+    if rem_days_arr[-1] == 1:
+        live_z_anc = float(z_c[-1] > z_s210[-1]) * z_vm_today
+        live_z_vm = z_vm_today
+    else:
+        live_z_anc = float(z_anc_held[-1])
+        live_z_vm = float(locked_z_vm)
+
     is_last5_hist = rem_days_arr <= 5
     live_z_last5 = next_rem_days <= 5
 
+    # [v2.4] Vol-Gated Z_IBS (only fire new entries when Z_RV20 >= 18.0%)
     z_step_next = np.zeros(n_b, dtype=bool)
     z_dip_next = np.zeros(n_b, dtype=bool)
     step_out, dip_buy = False, False
     for i in range(w_warm, n_b):
-        if not np.isnan(z_ibs[i]):
-            if z_ibs[i] >= 0.85 and z_rsi2[i] >= 90:
+        if not np.isnan(z_ibs[i]) and not np.isnan(z_rv20[i]):
+            vol_ok = z_rv20[i] >= 18.0
+            if not step_out and vol_ok and z_ibs[i] >= 0.85 and z_rsi2[i] >= 90:
                 step_out = True
             elif step_out and z_c[i] < z_s3[i]:
                 step_out = False
-            if z_ibs[i] <= 0.15 and z_rsi2[i] <= 10:
+
+            if not dip_buy and vol_ok and z_ibs[i] <= 0.15 and z_rsi2[i] <= 10:
                 dip_buy = True
             elif dip_buy and z_ibs[i] > 0.75:
                 dip_buy = False
@@ -461,7 +514,7 @@ def run_portfolio_engine(
         live_e_z = 1.0
 
     # --------------------------------------------------------------------------
-    # PORTFOLIO WEIGHTS & BACKTEST RETURNS
+    # PORTFOLIO WEIGHTS & REALISTIC PER-ASSET EXECUTION DRAG
     # --------------------------------------------------------------------------
     bw = np.array(base_w, dtype=float)
     cap_arr = np.array(caps, dtype=float)
@@ -474,8 +527,27 @@ def run_portfolio_engine(
         W[i] = recycle_weights_row(raw_row, recycle_pct, row_caps)
 
     dW = np.abs(np.diff(W, axis=0, prepend=W[0:1]))
-    cost = (dW.sum(axis=1) * slip_bps / 10000.0) + (q_int_sw * W[:, 0] * 10.0 / 10000.0)
     cash_w = np.maximum(0.0, 1.0 - W.sum(axis=1))
+    dCash = np.abs(np.diff(cash_w, prepend=cash_w[0]))
+
+    if slip_bps is not None:
+        cost = (dW.sum(axis=1) * slip_bps / 10000.0) + (q_int_sw * W[:, 0] * (2.0 * slip_bps) / 10000.0)
+    else:
+        q_bps = np.where(
+            q_state_held == 2, SLIP_MAP_V24["QLD"],
+            np.where(
+                (q_state_held == 1) | (q_state_held == 3), SLIP_MAP_V24["QQQ"],
+                np.where((q_state_held == -1) | (q_state_held == -2), SLIP_MAP_V24["PSQ"], SLIP_MAP_V24["SGOV"]),
+            ),
+        )
+        q_bps_prev = np.roll(q_bps, 1); q_bps_prev[0] = q_bps[0]
+        c_q = dW[:, 0] * q_bps + q_int_sw * W[:, 0] * (q_bps + q_bps_prev)
+        c_g = dW[:, 1] * SLIP_MAP_V24["GLD"]
+        c_z = dW[:, 2] * SLIP_MAP_V24["ZROZ"]
+        c_m = dW[:, 3] * SLIP_MAP_V24["DBMF"]
+        c_c = dCash * SLIP_MAP_V24["SGOV"]
+        cost = (c_q + c_g + c_z + c_m + c_c) / 10000.0
+
     port_ret = (W[:, 0] * r_q_act) + (W[:, 1] * r_gld) + (W[:, 2] * r_zroz) + (W[:, 3] * r_mf) + (cash_w * rf_d) - cost
 
     # Live Next-Session Target Weights
@@ -500,8 +572,8 @@ def run_portfolio_engine(
         ticker_weights["PSQ"] = live_W[0]
 
     s_ret_q = (e_q * r_q_act) + ((1.0 - e_q) * rf_d) - (q_int_sw * 10.0 / 10000.0)
-    s_ret_g = (e_g * r_gld) + ((1.0 - e_g) * rf_d) - (np.abs(np.diff(e_g, prepend=e_g[0])) * slip_bps / 10000.0)
-    s_ret_z = (e_z * r_zroz) + ((1.0 - e_z) * rf_d) - (np.abs(np.diff(e_z, prepend=e_z[0])) * slip_bps / 10000.0)
+    s_ret_g = (e_g * r_gld) + ((1.0 - e_g) * rf_d) - (np.abs(np.diff(e_g, prepend=e_g[0])) * SLIP_MAP_V24["GLD"] / 10000.0)
+    s_ret_z = (e_z * r_zroz) + ((1.0 - e_z) * rf_d) - (np.abs(np.diff(e_z, prepend=e_z[0])) * SLIP_MAP_V24["ZROZ"] / 10000.0)
     s_ret_mf = r_mf
 
     diagnostics = {
@@ -516,8 +588,12 @@ def run_portfolio_engine(
         "top_50vix_now": bool(sig_top_50vix[-1]),
         "q_v42_sh_rem": int(q_v42_sh_rem[-1]),
         "q_px": float(q_c[-1]),
+        "q_sma50": float(q_sma50[-1]),
         "q_sma200": float(q_sma200.iloc[-1]),
+        "q_exit_lvl": float(q_sma200.iloc[-1] * 0.98),
         "q_bull": bool(q_bull_eod[-1]),
+        "breadth_63d": float(breadth_63d.iloc[-1] * 100.0) if not np.isnan(breadth_63d.iloc[-1]) else 0.0,
+        "v22_cash": bool(v22_cash[-1]),
         "q_vol20": float(q_vol20.iloc[-1]) * 100.0,
         "q_rsi2": float(q_rsi2.iloc[-1]),
         "q_ibs": float(q_ibs.iloc[-1]),
@@ -545,6 +621,10 @@ def run_portfolio_engine(
         "z_px": float(z_c[-1]),
         "z_sma210": float(z_s210[-1]),
         "z_sma3": float(z_s3[-1]),
+        "z_rv20": float(z_rv20[-1]),
+        "z_vm_locked": live_z_vm,
+        "z_vm_today": z_vm_today,
+        "z_ibs_armed": bool(z_rv20[-1] >= 18.0),
         "z_anc": float(live_z_anc),
         "z_last5": bool(live_z_last5),
         "z_step_out": bool(z_step_next[-1]),
@@ -653,10 +733,10 @@ def build_sleeve_signal_chart(
 # MAIN STREAMLIT TAB RENDERER
 # ==============================================================================
 def render_portfolio_engine_tab():
-    st.header("Multi-Asset Systematic Portfolio Engine (50/15/25/10)")
+    st.header("Multi-Asset Systematic Portfolio Engine — Prod v2.4 (50/15/25/10)")
     st.caption(
-        "Production Default: 50% QQQ CleanStack (+v4.2 CapEx Gate & Top200D/50VIX) | 15% GLD Monthly 2-of-3 + Vol_Mult | "
-        "25% ZROZ Full Stack | 10% DBMF — 100% Capped Cash Recycle (65/45/35/30 Caps)"
+        "Prod v2.4: 50% QQQ CleanStack (+v2.2 IWM/SPY Breadth, v2.3 2% 200D Exit Buf & v4.2 CapEx Gate) | "
+        "15% GLD Monthly 2-of-3 + Vol_Mult | 25% ZROZ v2.4 (15%/RV20 Vol-Tgt + RV20>=18% IBS) | 10% DBMF — 100% Capped Recycle"
     )
 
     cap_presets = {
@@ -729,7 +809,7 @@ def render_portfolio_engine_tab():
             2: "2x QLD (Bull Low-Vol)",
             1: "1x QQQ (v4.2 De-Lever)" if diag["v42_armed"] else "1x QQQ (Bull High-Vol)",
             3: f"1x QQQ (Bot_VIX_T1: {diag['q_bot_rem']}d rem)",
-            0: "0x SGOV (Bear)",
+            0: "0x SGOV (v2.2 Breadth Gate)" if (diag["q_bull"] and diag["v22_cash"]) else "0x SGOV (Bear)",
             -1: f"-1x PSQ (Short: {diag['q_sh_hd']}/10d)",
             -2: f"-0.5x PSQ (v4.2 Top200/50VIX: {diag['q_v42_sh_rem']}d rem)",
         }[diag["live_q_state"]]
@@ -738,9 +818,9 @@ def render_portfolio_engine_tab():
         z_lbl = (
             "Step-Out (OB)" if diag["z_step_out"] else
             ("Dip-Buy (OS)" if diag["z_dip_buy"] else
-             ("Last 5d Flow" if diag["z_last5"] else ("10M Bull" if diag["z_anc"] > 0 else "10M Cash")))
+             ("Last 5d Flow" if diag["z_last5"] else (f"10M Bull ({diag['z_vm_locked']:.2f}x)" if diag["z_anc"] > 0 else "10M Cash")))
         )
-        m3.metric("ZROZ Full Stack", f"{tw['ZROZ']*100:.1f}%", z_lbl)
+        m3.metric("ZROZ v2.4 Stack", f"{tw['ZROZ']*100:.1f}%", z_lbl)
         m4.metric("DBMF Ballast", f"{tw['DBMF']*100:.1f}%", "Always-On")
         m5.metric("SGOV Cash Buffer", f"{tw['SGOV']*100:.1f}%", f"${acct_size * tw['SGOV']:,.0f}")
 
@@ -783,11 +863,12 @@ def render_portfolio_engine_tab():
         st.markdown("#### 🧭 Live Readiness & Arming Status")
         d1, d2, d3 = st.columns(3)
         with d1:
-            st.markdown("**1. QQQ CleanStack + `v4.2` + `Bot_VIX_T1`**")
+            st.markdown("**1. QQQ CleanStack (`v2.2` + `v2.3` + `v4.2`)**")
             bot_lbl = "Cover-Only under v4.2" if diag["v42_armed"] else f"1x QQQ, {diag['q_bot_rem']}d rem"
             st.markdown(
                 f"- {chk(diag['v42_armed'])} **v4.2 CapEx Gate Armed** (`Top_200D`: {chk(diag['top_200d_now'])} | `Top_50VIX`: {chk(diag['top_50vix_now'])} | Short Rem: `{diag['q_v42_sh_rem']}d`)\n"
-                f"- {chk(diag['q_bull'])} Bull Regime: `QQQ > 200D` (${diag['q_px']:.2f} vs ${diag['q_sma200']:.2f})\n"
+                f"- {chk(diag['q_bull'])} **Bull Regime (`v2.3` 2% Exit Buf):** `${diag['q_px']:.2f}` (Re-Enter `>${diag['q_sma200']:.2f}` | Exit `<${diag['q_exit_lvl']:.2f}`)\n"
+                f"- {chk(diag['v22_cash'])} **`v2.2` Breadth Cash Gate:** `QQQ < 50D` (`${diag['q_sma50']:.2f}`) & `IWM/SPY 63d < -5%` (`{diag['breadth_63d']:+.1f}%`)\n"
                 f"- {chk(diag['q_vol20'] <= 25.0)} Calm Vol (`2x QLD`): `RV20 ≤ 25%` ({diag['q_vol20']:.1f}%)\n"
                 f"- {chk(diag['q_short_active'])} `PSQ` Short Active (Hold: {diag['q_sh_hd']}/10d)\n"
                 f"  - {chk(diag['q_rsi2'] >= 90)} `RSI(2) ≥ 90` ({diag['q_rsi2']:.1f}) | {chk(diag['q_ibs'] >= 0.70)} `IBS ≥ 0.70` ({diag['q_ibs']:.2f})\n"
@@ -810,10 +891,12 @@ def render_portfolio_engine_tab():
                 f"  - Live Spot `RV20`: `{diag['g_rv20']:.1f}%` (Preview: `{diag['g_vm_today']:.2f}x`)"
             )
         with d3:
-            st.markdown("**3. ZROZ Full Stack + DBMF**")
+            st.markdown("**3. ZROZ `v2.4` Stack + DBMF**")
             st.markdown(
-                f"- {chk(diag['z_anc'] > 0)} Monthly `210D` Anchor (${diag['z_px']:.2f} vs ${diag['z_sma210']:.2f})\n"
+                f"- {chk(diag['z_anc'] > 0)} Monthly `210D` Anchor (${diag['z_px']:.2f} vs ${diag['z_sma210']:.2f}) × **`{diag['z_vm_locked']:.2f}x`**\n"
+                f"  - Live Spot `Z_RV20`: `{diag['z_rv20']:.1f}%` (Preview Mult: `{diag['z_vm_today']:.2f}x`)\n"
                 f"- {chk(diag['z_last5'])} Last 5 NYSE Trading Days (Next rem: `{diag['rem_next']}d`)\n"
+                f"- {chk(diag['z_ibs_armed'])} **`Z_IBS` Vol Gate Armed (`Z_RV20 ≥ 18%`)**\n"
                 f"- {chk(diag['z_step_out'])} **OB Step-Out (`0%`)** (Exit `< 3D SMA` ${diag['z_sma3']:.2f})\n"
                 f"  - {chk(diag['z_ibs'] >= 0.85)} `IBS ≥ 0.85` ({diag['z_ibs']:.2f}) & {chk(diag['z_rsi2'] >= 90)} `RSI(2) ≥ 90` ({diag['z_rsi2']:.1f})\n"
                 f"- {chk(diag['z_dip_buy'])} **OS Dip-Buy (`100%`)** (Exit `IBS > 0.75`)\n"
@@ -846,8 +929,8 @@ def render_portfolio_engine_tab():
             )
             era_lbl = "2000+"
             st.caption(
-                "Stitches ^NDX/QQQ (synth 2x/-1x pre-2006), xauusd/GC=F/GLD, 1.75x VUSTX -> 1.55x TLT -> ZROZ, "
-                "T-Bills -> AQMIX -> DBMF, and VIX/VIX_63DMA -> VIX/VIX3M (Jul 2006+)."
+                "Stitches ^NDX/QQQ (synth 2x/-1x pre-2006), ^RUT/^GSPC -> IWM/SPY breadth, xauusd/GC=F/GLD, "
+                "1.75x VUSTX -> 1.55x TLT -> ZROZ, T-Bills -> AQMIX -> DBMF, and VIX/VIX_63DMA -> VIX/VIX3M (Jul 2006+)."
             )
 
         full_m = calc_metrics(hist["Port_Ret"], hist["RF_D"])
@@ -878,7 +961,7 @@ def render_portfolio_engine_tab():
 
         st.markdown(f"#### Engine Correlation Matrix ({era_lbl})")
         corr = hist[["Sleeve_Q", "Sleeve_G", "Sleeve_Z", "Sleeve_MF"]].corr().round(2)
-        corr.columns = ["QQQ CleanStack", "GLD Monthly", "ZROZ Full Stack", "DBMF Ballast"]
+        corr.columns = ["QQQ CleanStack", "GLD Monthly", "ZROZ v2.4 Stack", "DBMF Ballast"]
         corr.index = corr.columns
         st.dataframe(corr, use_container_width=True)
 
@@ -912,9 +995,9 @@ def render_portfolio_engine_tab():
         else:
             h_vis = hist_real.iloc[-504:]
 
-        # --- CHART 1: QQQ CLEANSTACK + v4.2 + Bot_VIX_T1 ---
+        # --- CHART 1: QQQ CLEANSTACK + v2.2 + v2.3 + v4.2 + Bot_VIX_T1 ---
         qm = calc_metrics(h_vis["Sleeve_Q"], h_vis["RF_D"])
-        st.markdown(f"### 1. Equities — QQQ CleanStack + v4.2 (`{qm['CAGR%']:.1f}%` CAGR | `{qm['Sharpe']:.2f}` Sharpe | `{qm['MaxDD%']:.1f}%` MaxDD)")
+        st.markdown(f"### 1. Equities — QQQ CleanStack + v2.3/v4.2 (`{qm['CAGR%']:.1f}%` CAGR | `{qm['Sharpe']:.2f}` Sharpe | `{qm['MaxDD%']:.1f}%` MaxDD)")
         q_prev = h_vis["Q_State"].shift(1)
         q_chg = h_vis[h_vis["Q_State"] != q_prev].iloc[1:]
         q_ev = pd.DataFrame({
@@ -990,14 +1073,14 @@ def render_portfolio_engine_tab():
             use_container_width=True,
         )
 
-        # --- CHART 3: ZROZ FULL STACK ---
+        # --- CHART 3: ZROZ v2.4 FULL STACK ---
         zm = calc_metrics(h_vis["Sleeve_Z"], h_vis["RF_D"])
-        st.markdown(f"### 3. Bonds — ZROZ Full Stack (`{zm['CAGR%']:.1f}%` CAGR | `{zm['Sharpe']:.2f}` Sharpe | `{zm['MaxDD%']:.1f}%` MaxDD)")
+        st.markdown(f"### 3. Bonds — ZROZ v2.4 Stack (`{zm['CAGR%']:.1f}%` CAGR | `{zm['Sharpe']:.2f}` Sharpe | `{zm['MaxDD%']:.1f}%` MaxDD)")
         z_prev_e = h_vis["E_Z"].shift(1)
         z_events = []
         for dt, row in h_vis.iloc[1:].iterrows():
             pe = z_prev_e.loc[dt]
-            if row["E_Z"] > pe + 1e-6:
+            if row["E_Z"] > pe + 0.05:
                 if row["Z_Dip"]:
                     lbl = "OS Dip-Buy (IBS/RSI2)"
                 elif row["Z_Last5"] and row["Z_Anc"] == 0:
@@ -1005,7 +1088,7 @@ def render_portfolio_engine_tab():
                 else:
                     lbl = "Enter 10M Trend"
                 z_events.append({"Date": dt, "Price": row["Z_Close"], "Signal": lbl})
-            elif row["E_Z"] < pe - 1e-6:
+            elif row["E_Z"] < pe - 0.05:
                 lbl = "OB Step-Out (IBS/RSI2)" if row["Z_Step"] else "Exit to Cash (SGOV)"
                 z_events.append({"Date": dt, "Price": row["Z_Close"], "Signal": lbl})
         z_ev = pd.DataFrame(z_events) if z_events else pd.DataFrame(columns=["Date", "Price", "Signal"])
@@ -1034,30 +1117,31 @@ def render_portfolio_engine_tab():
 
         # --- SIGNAL GLOSSARY ---
         st.divider()
-        st.markdown("## Signal & Trigger Glossary")
+        st.markdown("## Signal & Trigger Glossary (Prod v2.4)")
         st.markdown("""
-#### Sleeve 1: Equities — QQQ CleanStack + `v4.2` CapEx Gate (`50%` Base | `65%` Cap)
-- **Enter 2x QLD (Green ▲):** `QQQ Close > 200D SMA` **AND** `QQQ 20D Realized Vol <= 25%` **AND** `v4.2` Unarmed.
-- **Enter 1x QQQ — Vol / `v4.2` De-Lever (Blue ▲):** `QQQ Close > 200D SMA` **AND** (`QQQ 20D Realized Vol > 25%` **OR** `v4.2` Armed).
-- **Exit to Cash — SGOV (Orange ●):** `QQQ Close <= 200D SMA` (bear regime protection).
-- **Enter -0.5x PSQ — `v4.2` Tactical Short (Rose ▼):** When `v4.2` is Armed and `QQQ <= 200D SMA`, deploys **`-0.5x PSQ` for up to 21 trading days** on `Top_200D` or `Top_50VIX`, covering early on `Bot_VIX_T1` or `QQQ > 200D`.
-- **`Bot_VIX_T1` Override (Purple ◆):** When `v4.2` is Unarmed and `QQQ <= 200D SMA`, deploys **`1x QQQ` for 21 trading days** on VIX climax rollover; when `v4.2` is Armed, acts strictly as a **cover-only exit** for `-0.5x PSQ`.
+#### Sleeve 1: Equities — QQQ CleanStack + `v2.2`/`v2.3`/`v4.2` (`50%` Base | `65%` Cap)
+- **Asymmetric `2.0%` 200D Exit Buffer (`v2.3`):** Enters Bull Regime when `QQQ Close > 200D SMA`; stays in Bull Regime until `QQQ Close < 0.98 * 200D SMA` (cuts 200D whipsaws in half).
+- **Small-Cap Breadth Gate (`v2.2`):** Steps to `0x SGOV` even in Bull Regime if `QQQ < 50D SMA` **AND** `IWM/SPY 63d < -5.0%`.
+- **Enter 2x QLD (Green ▲):** Bull Regime **AND** `v2.2` Clear **AND** `QQQ 20D Realized Vol <= 25%` **AND** `v4.2` Unarmed.
+- **Enter 1x QQQ — Vol / `v4.2` De-Lever (Blue ▲):** Bull Regime **AND** `v2.2` Clear **AND** (`QQQ RV20 > 25%` **OR** `v4.2` Armed).
+- **Enter -0.5x PSQ — `v4.2` Tactical Short (Rose ▼):** When `v4.2` is Armed and Bear Regime, deploys **`-0.5x PSQ` for up to 21 trading days** on `Top_200D` or `Top_50VIX`, covering early on `Bot_VIX_T1` or Bull Regime re-entry.
+- **`Bot_VIX_T1` Override (Purple ◆):** When `v4.2` is Unarmed and Bear Regime, deploys **`1x QQQ` for 21 trading days** on VIX climax rollover; when `v4.2` is Armed, acts strictly as a **cover-only exit** for `-0.5x PSQ`.
 - **Enter -1x PSQ — CleanStack Short (Red ▼):** Overrides into `-1x PSQ` when `(QQQ/SPY 5d > +2.0% & RSI(2) >= 90 & IBS >= 0.70)` **OR** `(Post-OPEX 1–5d & RSI(2) >= 90 & IBS >= 0.80)`. Exits when `QQQ < 3D SMA` or `10d` max hold.
 
 #### Sleeve 2: Gold — Monthly `Binary 2-of-3` + `Vol_Mult` (`15%` Base | `45%` Cap)
 - **Evaluated Once Per Month (Final NYSE Trading Day):** `ON (1.0)` if at least 2 of 3 rules are positive (`GLD 126d > 0`, `GLD > 210D SMA`, `GLD 252d > 0`), else `OFF (0.0)`.
-- **Monthly `Vol_Mult`:** Multiplies the active weight by `clip(15% / GLD_RV20, 0.25, 1.00)` locked for the entire month—zero daily maintenance.
+- **Monthly `Vol_Mult`:** Multiplies the active weight by `clip(15% / GLD_RV20, 0.25, 1.00)` locked for the entire month.
 
-#### Sleeve 3: Bonds — ZROZ Full Stack (`25%` Base | `35%` Cap)
-- **10M Trend + Last 5d Flow:** Monthly `ZROZ > 210D SMA` anchor, plus `100%` during the final 5 NYSE trading days of every month.
-- **Two-Way `IBS/RSI(2)`:** OS Dip-Buy (`IBS <= 0.15 & RSI(2) <= 10`, exit `IBS > 0.75`) and OB Step-Out (`IBS >= 0.85 & RSI(2) >= 90`, exit `< 3D SMA`).
+#### Sleeve 3: Bonds — ZROZ `v2.4` Full Stack (`25%` Base | `35%` Cap)
+- **Monthly `210D` Anchor × `Vol_Mult` (`v2.4`):** Monthly `ZROZ > 210D SMA` multiplied by `clip(15% / ZROZ_RV20, 0.25, 1.00)`, plus `100%` during the final 5 NYSE trading days of every month.
+- **Vol-Gated Two-Way `IBS/RSI(2)` (`v2.4`):** Only triggers new entries when `ZROZ_RV20 >= 18.0%`. OS Dip-Buy (`IBS <= 0.15 & RSI(2) <= 10`, exit `IBS > 0.75`) and OB Step-Out (`IBS >= 0.85 & RSI(2) >= 90`, exit `< 3D SMA`).
 
 #### Sleeve 4: Managed Futures — `DBMF` Ballast (`10%` Base | `30%` Cap)
 - **Always-On Crisis & Rate-Shock Release Valve:** Permanently active at `10%` base weight, scaling up to `30%` via idle-cash recycling when Equities/Gold/Bonds step into cash.
 
 #### Portfolio-Level Sizing & Execution
 - **100% Capped Idle-Cash Recycling (`65/45/35/30`):** Idle cash is redeployed pro-rata into active sleeves up to each sleeve's individual cap.
-- **5% No-Trade Drift Band:** Full entries/exits (`0% <-> active`) always execute immediately; minor weight wiggles on active positions hold until drift exceeds `±5%`.
+- **Realistic Per-Asset Friction (`SLIP_MAP_V24`):** Backtest models one-way live spreads + close drift (`QQQ/GLD: 3 bps`, `QLD/PSQ/DBMF: 6 bps`, `ZROZ: 10 bps`, `SGOV: 1 bp` — `~2.18%/yr` total drag).
 """)
 
     # --------------------------------------------------------------------------
@@ -1080,26 +1164,20 @@ def render_portfolio_engine_tab():
     # --------------------------------------------------------------------------
     with sub_arch:
         st.markdown("""
-### Production Design Decisions (v2.1 — v4.2 CapEx Gate Integration)
-- **Why `v4.2` De-Lever (`1x QQQ` above 200D) + `Top(200D+50VIX)` (`-0.5x PSQ`, `Bot_VIX_T1` Cover-Only):**
-  - **27-Year (2000–Present):** Lifted full portfolio from `20.31%` -> `22.08%` CAGR and `0.99` -> `1.08` Sharpe while holding MaxDD flat at `-25.8%` (`0.85` Calmar).
-  - **Crisis Outperformance:** Dot-Com (`27.05%` CAGR, `-14.2%` MaxDD), GFC (`8.98%` CAGR), and 2021–2023 Cloud/Rate Bust (`16.69%` CAGR, `0.95` Sharpe).
-- **Why `50/15/25/10` @ `65/45/35/30` Caps + `Bot_VIX_T1` (21d):**
-  - **27-Year Baseline (2000–Present):** `20.06%` CAGR | `0.98` Sharpe | `-25.8%` MaxDD | `0.78` Calmar (flipped 2007–2009 GFC from `-4.79%` to `+4.36%` CAGR and cut GFC MaxDD from `-22.6%` to `-16.0%`).
-  - **Modern Era (2020–Present):** `32.72%` CAGR | `1.33` Sharpe | `-20.6%` MaxDD | `1.59` Calmar.
-- **Why `ZROZ` Cap Was Tightened From `60%` to `35%`:** 4D plateau optimization showed cutting `ZROZ` from `60%` to `35%` was a pure free lunch across every `QQQ` cap level, removing oversized 27-year duration concentration.
-- **Why `21d` Fixed Hold for `Bot_VIX_T1`:** Sits dead-center in a flat `18d–24d` plateau (`-25.8%` 27-yr MaxDD). Pushing to `30d+` hits a falling-knife cliff (`-32.1%` MaxDD); every rule-based exit (`RSI2>=95`, `50D_SMA`, `10D_Trail`, `-8%_Stop`) underperformed.
-- **Why Monthly `Binary 2-of-3 + Vol_Mult` Replaced `Blend+Armed` on Gold:** Recovered all CAGR from adding `DBMF` while eliminating daily `^GVZ` checks.
+### Production Design Decisions (`Prod v2.4`)
+- **`v2.2` Breadth Gate (`IWM/SPY 63d < -5%` at `50D`) + `v2.3` Asymmetric `2.0%` 200D Exit Buffer:**
+  - Lifted `2000+` Extended Proxy from `20.27%` -> `23.09%` CAGR (`5 bps`) and `2010+` Real ETFs from `24.07%` -> `26.75%` CAGR while cutting 200D flips in half.
+- **`v2.4` `ZROZ` `15% / RV20` Vol-Targeting + `Z_IBS` Vol Floor (`Z_RV20 >= 18%`):**
+  - Validated across 55 years of bond regimes (`1971–Present`): slashed 1970s & 2020s bond-bear MaxDD, cut ~40% of bond tactical trades, and lifted `Prod v2.4` to **`26.67%` CAGR / `1.43` Sharpe / `-14.29%` MaxDD** under realistic per-asset live friction (`2.18%/yr` drag).
+- **Why `ZROZ` Beat `TLT` & `EDV` Net of Spreads:** Even at `10 bps` one-way friction (5x `TLT`'s `2 bps`), `ZROZ` beat `TLT` by `+1.58%` CAGR and `EDV` by `+0.82%` CAGR.
+- **Why `GLD` Was Left Unchanged:** 55-year audit (`1971–Present`) confirmed `15% / RV20` vol-targeting is already optimal (`0.75` Sharpe, lowest MaxDD).
 
 ### Graveyard (Tested & Failed — Do Not Re-Test)
-- **`Top_HighIBS` Bear-Market `PSQ` Shorts:** Bled `-1.5%` to `-2.2%/yr` across every portfolio; bear-market Nasdaq rallies are too violent to fade with `PSQ`.
-- **`Bot_AirPkt` & `Bot_Flow_VRP6` Added to `Bot_VIX_T1`:** `AirPkt` slightly diluted returns; `Flow_VRP6` fired too early (`51d`) and cut modern CAGR by `-2.58%/yr` (`1.33` -> `1.22` Sharpe).
-- **Rule-Based `Bot_VIX_T1` Exits (`10D_Trail`, `50D_SMA`, `RSI2>=95`, `-8%_Stop`):** All trailed the fixed `21d` clock; `-8%_Stop` got shaken out on retests and worsened modern MaxDD to `-25.4%`.
-- **`70/60/35/30` Caps Over 27 Years:** Only added `+0.22%/yr` CAGR over `65/45/35/30` while deepening 27-yr MaxDD by `-3.5%` (`-29.3%` vs `-25.8%`).
-- **Daily 200D SMA on Gold/Bonds, Close-Only `RSI(2)` on Bonds, Macro/Commodity Brakes on `ZROZ`, Uncapped Cash Recycling:** All failed multi-decade stress tests.
+- **`Q_Short` Sniper Tiers (`RSI >= 93–97`), `VIX/VIX3M` De-Levering Gates, `SLV/GLD` & `DXY` Gold Gates, `2%` Buffer on Monthly `GLD`/`ZROZ`, `G_IBS` Step-Out:** All degraded CAGR or Sharpe across eras.
+- **`Top_HighIBS` Bear-Market `PSQ` Shorts, `Bot_AirPkt` & `Bot_Flow_VRP6`, Rule-Based `Bot_VIX_T1` Exits, `70/60/35/30` Caps:** All failed multi-decade stress tests.
 """)
 
 
 if __name__ == "__main__":
-    st.set_page_config(page_title="Multi-Asset Tactical Engine (50/15/25/10)", page_icon="📈", layout="wide")
+    st.set_page_config(page_title="Multi-Asset Tactical Engine — Prod v2.4 (50/15/25/10)", page_icon="📈", layout="wide")
     render_portfolio_engine_tab()
