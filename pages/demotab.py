@@ -327,7 +327,7 @@ def run_fullstack_crash_engines(
     rf_d = (1.0 + rf_ann) ** (1.0 / 252.0) - 1.0
     ret = {k: v.pct_change(fill_method=None).fillna(0.0) for k, v in px.items()}
 
-  def _align_fred(s: pd.Series, fill_val=np.nan) -> pd.Series:
+        def _align_fred(s: pd.Series, fill_val=np.nan) -> pd.Series:
         if s is None or len(s) == 0:
             return pd.Series(fill_val, index=days, dtype=float)
         s = s.copy()
