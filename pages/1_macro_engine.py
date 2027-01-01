@@ -1971,14 +1971,58 @@ def render_dashboard():
         else:
             st.info("No triggers for this signal inside the selected filter window.")
 
-        st.divider()
-        scope_lbl = "Bear Markets Only" if bear_only else "1998–Present"
+st.divider()
+        lb_mode = st.select_slider(
+            "Leaderboard Overlay Split",
+            options=[
+                "Combined (1998+)",
+                "Split: Confirmed vs Unconfirmed (2007+)",
+                "Split + 0.5x Blend (2007+)",
+            ],
+            value="Combined (1998+)",
+            key="lb_overlay_split_slider",
+        )
+        split_active = lb_mode != "Combined (1998+)"
+        include_blend = lb_mode == "Split + 0.5x Blend (2007+)"
+
+        if split_active:
+            df_lb = df_audit.loc[df_audit.index >= "2007-04-11"]
+            scope_lbl = "2007–Present | Bear Markets Only" if bear_only else "2007–Present (Exact ETF Overlay)"
+        else:
+            df_lb = df_audit
+            scope_lbl = "Bear Markets Only" if bear_only else "1998–Present"
+
         st.subheader(f"All-Signal Leaderboard ({hold_choice} Hold | {scope_lbl})")
+
+        def _make_lb_row(sig_k, s_meta, sig_h, rets_series, status_lbl, overlay_lbl):
+            st_row = summarize_returns(rets_series)
+            gross_win = rets_series[rets_series > 0].sum()
+            gross_loss = abs(rets_series[rets_series < 0].sum())
+            if len(rets_series) == 0:
+                pf_sort = -1.0
+            elif gross_loss == 0:
+                pf_sort = float("inf") if gross_win > 0 else 0.0
+            else:
+                pf_sort = float(gross_win / gross_loss)
+            return {
+                "Side": s_meta["side"],
+                "Tier": f"T{s_meta['tier']}",
+                "Signal": sig_k,
+                "Status": status_lbl,
+                "Hold": f"{sig_h}d",
+                "N": st_row["N"],
+                "Win Rate": st_row["Win%"],
+                "Avg Ret": st_row["Avg"],
+                "Worst": st_row["Worst"],
+                "PF": st_row["PF"],
+                "Overlay": overlay_lbl,
+                "_pf_sort": pf_sort,
+            }
 
         ret_cache = {}
         lb_rows = []
         for sig_k, s_meta in SIGNAL_REGISTRY.items():
-            if sig_k not in df_audit.columns:
+            if sig_k not in df_lb.columns:
                 continue
             sig_h = s_meta["hold"] if hold_choice == "Default" else int(hold_choice.replace("d", ""))
             if sig_h not in ret_cache:
@@ -1989,32 +2033,41 @@ def render_dashboard():
                     ret_cache[sig_h] = (hist_df["SPX_O"].shift(-(sig_h + 1)) / hist_df["SPX_O"].shift(-1) - 1.0) * 100.0 - COST_BPS
 
             sig_sgn = -1.0 if s_meta["side"] == "SHORT" else 1.0
-            sig_idx = df_audit.index[df_audit[sig_k].fillna(False)]
-            rets = (sig_sgn * ret_cache[sig_h].reindex(sig_idx)).dropna()
+            sig_rows = df_lb[df_lb[sig_k].fillna(False)]
+            rets = (sig_sgn * ret_cache[sig_h].reindex(sig_rows.index)).dropna()
+            sig_bmode = s_meta.get("badge_mode")
+            ov_lbl = BADGE_MODE_LABELS.get(sig_bmode, "—")
 
-            st_row = summarize_returns(rets)
-            gross_win = rets[rets > 0].sum()
-            gross_loss = abs(rets[rets < 0].sum())
-            if len(rets) == 0:
-                pf_sort = -1.0
-            elif gross_loss == 0:
-                pf_sort = float("inf") if gross_win > 0 else 0.0
+            if not split_active or not sig_bmode:
+                status_lbl = "All (No Overlay)" if (split_active and not sig_bmode) else "All"
+                lb_rows.append(_make_lb_row(sig_k, s_meta, sig_h, rets, status_lbl, ov_lbl))
             else:
-                pf_sort = float(gross_win / gross_loss)
+                if rets.empty:
+                    continue
+                matched_rows = sig_rows.reindex(rets.index)
+                buckets = pd.Series(
+                    [get_signal_badge(sig_k, r)["bucket"] for _, r in matched_rows.iterrows()],
+                    index=rets.index,
+                )
+                valid_mask = buckets != "N/A"
+                rets_v = rets[valid_mask]
+                b_v = buckets[valid_mask]
 
-            lb_rows.append({
-                "Side": s_meta["side"],
-                "Tier": f"T{s_meta['tier']}",
-                "Signal": sig_k,
-                "Hold": f"{sig_h}d",
-                "N": st_row["N"],
-                "Win Rate": st_row["Win%"],
-                "Avg Ret": st_row["Avg"],
-                "Worst": st_row["Worst"],
-                "PF": st_row["PF"],
-                "Overlay": BADGE_MODE_LABELS.get(s_meta.get("badge_mode"), "—"),
-                "_pf_sort": pf_sort,
-            })
+                conf_rets = rets_v[b_v == "CONFIRMED"]
+                unconf_rets = rets_v[b_v.isin(["WARNED", "SIZE_CAP"])]
+
+                if not conf_rets.empty:
+                    conf_lbl = "✅ Clear (1.0x)" if sig_bmode == "xasset_half_size" else "✅ Confirmed"
+                    lb_rows.append(_make_lb_row(sig_k, s_meta, sig_h, conf_rets, conf_lbl, ov_lbl))
+                if not unconf_rets.empty:
+                    unconf_lbl = "⚠️ Contagion (1.0x)" if sig_bmode == "xasset_half_size" else "⚠️ Unconfirmed"
+                    lb_rows.append(_make_lb_row(sig_k, s_meta, sig_h, unconf_rets, unconf_lbl, ov_lbl))
+                if include_blend and sig_bmode == "xasset_half_size" and not rets_v.empty:
+                    blend_rets = pd.Series(
+                        np.where(b_v == "SIZE_CAP", 0.5 * rets_v.values, rets_v.values),
+                        index=rets_v.index,
+                    )
+                    lb_rows.append(_make_lb_row(sig_k, s_meta, sig_h, blend_rets, "⚖️ 0.5x Capped Blend", ov_lbl))
 
         if lb_rows:
             lb_df = (
@@ -2022,6 +2075,8 @@ def render_dashboard():
                 .sort_values(by=["Side", "_pf_sort"], ascending=[True, False])
                 .drop(columns=["_pf_sort"])
             )
+            if not split_active:
+                lb_df = lb_df.drop(columns=["Status"])
             st.dataframe(lb_df, width="stretch", hide_index=True)
 
         st.divider()
