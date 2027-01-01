@@ -10,9 +10,9 @@ pg = st.navigation([
     st.Page("pages/gold_engine.py", title="Gold Engine", icon="🪙"),
     st.Page("pages/epicenter_index_comp.py", title="Epicenter vs. Index Comparisons", icon="⚖️"),
     st.Page("pages/breadth_thrust_tab.py", title="Breadth Thrusts", icon="🚀"),
+    st.Page("pages/sector_rotation_tab.py", title="Sector & Asset Rotation", icon="🔄"),
     st.Page("pages/portfolio_engine_tab.py", title="50/20/30 Portfolio Engine", icon="💼"),
     st.Page("pages/historical_engine_backtest.py", title="Historical Engine Backtest", icon="🕓"),
-    st.Page("pages/sector_rotation_tab.py", title="Sector & Asset Rotation", icon="🔄"),
-    st.Page("pages/demotab.py", title="demo portfolio tab", icon="🔄"),
+    st.Page("pages/demotab.py", title="Crash Specific Portfolios", icon="📈"),
 ])
 pg.run()
