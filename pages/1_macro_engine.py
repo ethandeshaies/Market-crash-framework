@@ -1971,7 +1971,7 @@ def render_dashboard():
         else:
             st.info("No triggers for this signal inside the selected filter window.")
 
-    st.divider()
+        st.divider()
         lb_mode = st.select_slider(
             "Leaderboard Overlay Split",
             options=[
