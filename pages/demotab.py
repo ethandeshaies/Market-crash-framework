@@ -84,17 +84,20 @@ def _extract_ohlc_series(df: pd.DataFrame, col_name: str, tkr: str) -> pd.Series
     return pd.Series(dtype=float)
 
 
-def _fetch_fred_series(sid: str, timeout: int = 5) -> pd.Series:
+def _fetch_fred_series(sid: str, timeout: int = 10) -> pd.Series:
+    empty = pd.Series(dtype=float, index=pd.DatetimeIndex([], dtype="datetime64[ns]"))
     try:
         url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}"
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             df = pd.read_csv(io.BytesIO(resp.read()), index_col=0, parse_dates=True)
         s = pd.to_numeric(df.iloc[:, 0], errors="coerce").dropna()
-        s.index = pd.to_datetime(s.index).tz_localize(None).normalize()
+        if s.empty:
+            return empty
+        s.index = pd.to_datetime(s.index).tz_localize(None).normalize().astype("datetime64[ns]")
         return s.sort_index()
     except Exception:
-        return pd.Series(dtype=float)
+        return empty
 
 
 # ==============================================================================
@@ -127,7 +130,7 @@ def load_fullstack_market_data():
                 pass
 
     for tbl in (c_all, h_all, l_all):
-        tbl.index = pd.to_datetime(tbl.index).tz_localize(None).normalize()
+        tbl.index = pd.to_datetime(tbl.index).tz_localize(None).normalize().astype("datetime64[ns]")
 
     days = c_all["SPY"].dropna().index
     align = lambda s: s.reindex(days).ffill()
@@ -324,17 +327,25 @@ def run_fullstack_crash_engines(
     rf_d = (1.0 + rf_ann) ** (1.0 / 252.0) - 1.0
     ret = {k: v.pct_change(fill_method=None).fillna(0.0) for k, v in px.items()}
 
+  def _align_fred(s: pd.Series, fill_val=np.nan) -> pd.Series:
+        if s is None or len(s) == 0:
+            return pd.Series(fill_val, index=days, dtype=float)
+        s = s.copy()
+        s.index = pd.to_datetime(s.index).tz_localize(None).normalize().astype(days.dtype)
+        out = s.reindex(days, method="ffill")
+        return out.fillna(fill_val) if not pd.isna(fill_val) else out
+
     # Global FRED Switches (Strict T-2 effective lag)
-    walcl = (fred["WALCL"] / 1000.0).reindex(days, method="ffill").shift(1)
-    tga = (fred["WTREGEN"] / 1000.0).reindex(days, method="ffill").shift(1)
-    rrp = fred["RRPONTSYD"].reindex(days, method="ffill").fillna(0.0).shift(1)
+    walcl = _align_fred(fred["WALCL"] / 1000.0).shift(1)
+    tga = _align_fred(fred["WTREGEN"] / 1000.0).shift(1)
+    rrp = _align_fred(fred["RRPONTSYD"], fill_val=0.0).shift(1)
     liq_4w = (walcl - tga - rrp).diff(20)
     anti_qe = (liq_4w.isna() | (liq_4w < 75.0)).values
 
-    hy_pct = (fred["HY_OAS"].rolling(756, min_periods=60).rank(pct=True) * 100.0).reindex(days, method="ffill").shift(1)
-    bb_pct = (fred["BB_OAS"].rolling(756, min_periods=60).rank(pct=True) * 100.0).reindex(days, method="ffill").shift(1)
-    bb_bps = fred["BB_OAS"].reindex(days, method="ffill").shift(1)
-    tips10 = fred["TIPS10"].reindex(days, method="ffill").shift(1)
+    hy_pct = _align_fred(fred["HY_OAS"].rolling(756, min_periods=60).rank(pct=True) * 100.0).shift(1)
+    bb_pct = _align_fred(fred["BB_OAS"].rolling(756, min_periods=60).rank(pct=True) * 100.0).shift(1)
+    bb_bps = _align_fred(fred["BB_OAS"]).shift(1)
+    tips10 = _align_fred(fred["TIPS10"]).shift(1)
 
     # v4.2 Market Structural Score
     rsp_spy = px["RSP"] / px["SPY"]
