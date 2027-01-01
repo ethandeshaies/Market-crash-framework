@@ -10,6 +10,7 @@ from plotly.subplots import make_subplots
 from shared_data import load_all_fred
 
 SECTORS = ["XLK", "XLF", "XLY", "XLE", "XLI", "XLV", "XLP", "XLU", "XLB"]
+XASSET_ETFS = ["SPY", "IWM", "EEM", "HYG", "TLT", "GLD", "USO"]
 BREADTH_TICKERS = [
     "AAPL", "MSFT", "INTC", "CSCO", "ORCL", "IBM", "TXN", "QCOM", "ADBE", "AMAT", "T", "VZ", "DIS", "CMCSA",
     "JPM", "BAC", "WFC", "C", "AXP", "USB", "PNC", "AIG", "GS", "MS",
@@ -179,6 +180,30 @@ SIGNAL_REGISTRY = {
     },
 }
 
+# Causal Cross-Asset (7-ETF 5d) & Credit (HYG < 50D SMA) Overlay Badge Routing
+BADGE_MODES = {
+    "Top_HighIBS":     "credit_confirm",
+    "Top_200D":        "credit_confirm",
+    "Top_100D":        "credit_confirm",
+    "Top_RSI50":       "credit_confirm",
+    "Top_50VIX":       "credit_confirm",
+    "Sig_Gen_Bottom":  "xasset_inverse_warn",
+    "Bot_VIX_T1":      "xasset_half_size",
+    "Bot_Flow_VRP6":   "xasset_half_size",
+    "Bot_AirPkt":      "xasset_half_size",
+    "Sig_Flow_Bounce": "xasset_confirm",
+    "Bot_3Way_LowRV":  "xasset_confirm",
+}
+BADGE_MODE_LABELS = {
+    "credit_confirm":      "Credit Confirm (HYG < 50D)",
+    "xasset_inverse_warn": "Inverse Warning (XAsset 5d Clear)",
+    "xasset_half_size":    "Tail Size-Cap (0.5x in XAsset 5d)",
+    "xasset_confirm":      "Liquidation Confirm (XAsset 5d ON)",
+}
+for _sig_k, _b_mode in BADGE_MODES.items():
+    if _sig_k in SIGNAL_REGISTRY:
+        SIGNAL_REGISTRY[_sig_k]["badge_mode"] = _b_mode
+
 ANALOG_PRESETS = {
     "US: 2000–2002 Dot-Com Bust": ("^GSPC", "2000-09-01", "2003-06-01", False, "#3b82f6"),
     "US: 2007–2009 Global Financial Crisis": ("^GSPC", "2007-10-09", "2009-12-31", False, "#f59e0b"),
@@ -193,6 +218,42 @@ ANALOG_PRESETS = {
 # ==============================================================================
 # HELPERS
 # ==============================================================================
+def get_signal_badge(sig_name: str, row: pd.Series):
+    """Returns confirming/warning/size-cap badge metadata for a signal on a given bar."""
+    mode = SIGNAL_REGISTRY.get(sig_name, {}).get("badge_mode")
+    if not mode:
+        return None
+
+    if mode == "credit_confirm":
+        hyg_b50 = row.get("HYG_Below50", np.nan)
+        if pd.isna(hyg_b50):
+            return {"bucket": "N/A", "tag": "— Pre-2007 (No HYG)", "tone": "neutral", "size_mult": 1.0}
+        if bool(hyg_b50):
+            return {"bucket": "CONFIRMED", "tag": "✅ Credit Confirm (HYG < 50D)", "tone": "confirm", "size_mult": 1.0}
+        return {"bucket": "WARNED", "tag": "⚠️ Credit Healthy (HYG ≥ 50D — V-Bounce Risk)", "tone": "warn", "size_mult": 1.0}
+
+    ctg = row.get("XAsset_Contag_5d", np.nan)
+    if pd.isna(ctg):
+        return {"bucket": "N/A", "tag": "— Pre-2007 (No 7-ETF)", "tone": "neutral", "size_mult": 1.0}
+    is_ctg = bool(ctg)
+
+    if mode == "xasset_inverse_warn":
+        if is_ctg:
+            return {"bucket": "WARNED", "tag": "⚠️ XAsset Contagion 5d (5+/7 — Dead-Cat Risk)", "tone": "warn", "size_mult": 0.5}
+        return {"bucket": "CONFIRMED", "tag": "✅ XAsset Clear (<5/7)", "tone": "confirm", "size_mult": 1.0}
+
+    if mode == "xasset_half_size":
+        if is_ctg:
+            return {"bucket": "SIZE_CAP", "tag": "⚠️ Contagion 5d (5+/7) — Cap 0.5x Size", "tone": "size_cap", "size_mult": 0.5}
+        return {"bucket": "CONFIRMED", "tag": "✅ XAsset Clear (<5/7) — Full 1.0x Size", "tone": "confirm", "size_mult": 1.0}
+
+    if mode == "xasset_confirm":
+        if is_ctg:
+            return {"bucket": "CONFIRMED", "tag": "✅ XAsset Liquidation Confirm (5+/7)", "tone": "confirm", "size_mult": 1.0}
+        return {"bucket": "WARNED", "tag": "⚠️ Isolated Dip (<5/7 — Unconfirmed)", "tone": "warn", "size_mult": 1.0}
+
+    return None
+
 def to_naive_index(idx, is_intraday=False):
     if is_intraday:
         dt = pd.to_datetime(idx, errors="coerce", utc=True)
@@ -397,8 +458,8 @@ def fetch_cftc_es_am_pct():
     except Exception:
         return None, None
 
-def compute_all_signals(df, sector_df=None, price_only=False, combo_window=5, cooldown=15, epi_lookback=60):
-    """Computes all v2.2 Tier 1 Core + Tier 2/3 Secondary/Legacy signals."""
+def compute_all_signals(df, sector_df=None, xasset_df=None, price_only=False, combo_window=5, cooldown=15, epi_lookback=60):
+    """Computes all v2.2 Tier 1 Core + Tier 2/3 Secondary/Legacy signals + Causal Cross-Asset/Credit Overlays."""
     d = df.copy()
     d["SMA5"]   = d["SPX"].rolling(5).mean()
     d["SMA50"]  = d["SPX"].rolling(50).mean()
@@ -545,7 +606,7 @@ def compute_all_signals(df, sector_df=None, price_only=False, combo_window=5, co
         d["Bot_RSI14_Turn"] = debounce(rsi14_armed & (d["RSI14"] > d["RSI14"].shift(1)) & up_day & vix_dn, 15)
         d["Bot_3Way_LowRV"] = debounce(raw_3way & (d["RV20"] < 22.0), cooldown)
         d["Bot_AirPkt"]     = debounce((d["Bot_VIX_T1"] | d["Bot_RSI14_Turn"]) & d["Air_Pocket_Active"], cooldown)
-        d["Armed_Bot_VIX"] = arm_t1 & ~d["Bot_VIX_T1"]
+        d["Armed_Bot_VIX"]  = arm_t1 & ~d["Bot_VIX_T1"]
 
         vix_low = (d["VIX"] <= 21.0) | ((d["VIX"] <= d["VIX"].rolling(20).min()) & (d["VIX"] < d["VIX_DMA50"]))
         r_vix = (gate_bear & vix_low).rolling(combo_window).max().fillna(0).astype(bool)
@@ -614,6 +675,21 @@ def compute_all_signals(df, sector_df=None, price_only=False, combo_window=5, co
         d["Bot_Flow_VRP6"] = False
 
     d["Armed_Top_Struct"] = (test_200 | test_100 | test_avwap) & ~red_day
+
+    # --- CAUSAL CROSS-ASSET CONTAGION & CREDIT OVERLAYS (2007-04-11+ ONLY) ---
+    x_base_cols = [
+        "XAsset_Count", "XAsset_5of7", "XAsset_Contag_5d",
+        "XAsset_DashCash", "XAsset_DashCash_5d", "HYG_SMA50", "HYG_Below50",
+    ] + [f"XS_{t}" for t in XASSET_ETFS]
+
+    if not price_only and xasset_df is not None and not xasset_df.empty:
+        xa_aligned = xasset_df.reindex(d.index).ffill(limit=2)
+        for col in x_base_cols:
+            d[col] = xa_aligned[col] if col in xa_aligned.columns else np.nan
+    else:
+        for col in x_base_cols:
+            d[col] = np.nan
+
     return d, current_epi
 
 def render_binary_hero(title, verdict, confidence, band_label, action_text, meta_text, veto_msg=None, high_cut=85):
@@ -652,14 +728,74 @@ def render_binary_hero(title, verdict, confidence, band_label, action_text, meta
 # 1. DATA LOADERS
 # ==============================================================================
 @st.cache_data(ttl=3600, show_spinner=False)
-def load_sector_etfs(_cache_v=9):
+def load_sector_etfs(_cache_v=10):
     raw = yf.download(SECTORS, start="1999-01-01", auto_adjust=True, progress=False)
     close_df = raw["Close"] if "Close" in raw else raw
     frames = {sec: extract_series(close_df, sec) for sec in SECTORS if sec in close_df.columns}
     return pd.concat(frames, axis=1).sort_index().ffill() if frames else pd.DataFrame()
 
+@st.cache_data(ttl=120, show_spinner=False)
+def load_xasset_etfs(_cache_v=10):
+    """
+    Causal 7-ETF Cross-Asset Liquidation (XAsset_5of7, Dash-for-Cash) & HYG 50-DMA credit gate.
+    Exact coverage starts 2007-04-11 (HYG inception); pre-2007 remains NaN.
+    """
+    raw = yf.download(XASSET_ETFS, start="2007-01-01", auto_adjust=True, progress=False)
+    if raw is None or raw.empty:
+        return pd.DataFrame()
+
+    close_df = raw["Close"] if "Close" in raw else raw
+    high_df  = raw["High"]  if "High"  in raw else close_df
+    low_df   = raw["Low"]   if "Low"   in raw else close_df
+
+    if "SPY" not in close_df.columns:
+        return pd.DataFrame()
+
+    spy_c = extract_series(close_df, "SPY")
+    out = pd.DataFrame(index=spy_c.index)
+    str_flags = pd.DataFrame(index=out.index, dtype=bool)
+    valid_flags = pd.DataFrame(index=out.index, dtype=bool)
+
+    for t in XASSET_ETFS:
+        if t not in close_df.columns:
+            valid_flags[t] = False
+            str_flags[t] = False
+            continue
+        c = extract_series(close_df, t).reindex(out.index)
+        h = extract_series(high_df, t).reindex(out.index).fillna(c)
+        l = extract_series(low_df, t).reindex(out.index).fillna(c)
+
+        ema10 = c.ewm(span=10, adjust=False).mean()
+        prev_c = c.shift(1)
+        tr = pd.concat([(h - l), (h - prev_c).abs(), (l - prev_c).abs()], axis=1).max(axis=1)
+        atr14 = tr.ewm(alpha=1.0 / 14.0, adjust=False).mean()
+        rsi5 = calc_rsi(c, 5)
+
+        is_valid = c.notna() & atr14.notna() & rsi5.notna()
+        valid_flags[t] = is_valid
+        stretched = ((rsi5 < 30.0) & (c < (ema10 - 1.0 * atr14))).fillna(False)
+        str_flags[t] = stretched
+        out[f"XS_{t}"] = stretched.where(is_valid)
+
+        if t == "HYG":
+            hyg_sma50 = c.rolling(50).mean()
+            out["HYG_SMA50"] = hyg_sma50
+            out["HYG_Below50"] = (c < hyg_sma50).where(hyg_sma50.notna())
+
+    all7_valid = valid_flags.all(axis=1)
+    x_cnt = str_flags.sum(axis=1)
+    raw_5of7 = str_flags["SPY"] & (x_cnt >= 5)
+    raw_dash = str_flags["SPY"] & str_flags["TLT"] & str_flags["GLD"]
+
+    out["XAsset_Count"]       = x_cnt.where(all7_valid)
+    out["XAsset_5of7"]        = raw_5of7.where(all7_valid)
+    out["XAsset_Contag_5d"]   = raw_5of7.rolling(6, min_periods=1).max().fillna(0).astype(bool).where(all7_valid)
+    out["XAsset_DashCash"]    = raw_dash.where(all7_valid)
+    out["XAsset_DashCash_5d"] = raw_dash.rolling(6, min_periods=1).max().fillna(0).astype(bool).where(all7_valid)
+    return out
+
 @st.cache_data(ttl=3600, show_spinner=False)
-def load_systematic_suite_data(_cache_v=9):
+def load_systematic_suite_data(_cache_v=10):
     """Loads 2Y ETFs & 66-stock breadth basket for Tab 7 (Systematic Strategies)."""
     core_syms = ["SPY", "QQQ", "IWM", "TLT", "XLG", "RSP", "KMLM"]
     raw_c = yf.download(core_syms, period="2y", auto_adjust=True, progress=False)
@@ -774,7 +910,7 @@ def load_systematic_suite_data(_cache_v=9):
     return core_data, thrust_meta
 
 @st.cache_data(ttl=86400, show_spinner=False)
-def load_price_only_analog(ticker: str, start_date: str, end_date: str, _cache_v=9):
+def load_price_only_analog(ticker: str, start_date: str, end_date: str, _cache_v=10):
     warmup = (pd.to_datetime(start_date) - pd.DateOffset(years=5)).strftime("%Y-%m-%d")
     raw = yf.download(ticker, start=warmup, end=end_date, auto_adjust=False, progress=False)
     if raw is None or raw.empty:
@@ -795,11 +931,11 @@ def load_price_only_analog(ticker: str, start_date: str, end_date: str, _cache_v
     else:
         d["SPX_VOL"] = 0.0
     d["SMA20"] = d["SPX"].rolling(20).mean()
-    d, _ = compute_all_signals(d, sector_df=None, price_only=True)
+    d, _ = compute_all_signals(d, sector_df=None, xasset_df=None, price_only=True)
     return d.loc[(d.index >= start_date) & (d.index <= end_date)]
 
 @st.cache_data(ttl=120, show_spinner=False)
-def load_live_data(_cache_v=9):
+def load_live_data(_cache_v=10):
     tickers = [
         "^GSPC", "^VIX", "^VIX3M", "^VIX9D", "^VVIX", "^MOVE",
         "DX-Y.NYB", "GC=F", "SI=F", "GDX", "GLD", "HYG", "IEI", "TLT", "^TNX",
@@ -945,10 +1081,11 @@ def load_intraday_tape():
         return None
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def load_historical_signals(_cache_v=9):
+def load_historical_signals(_cache_v=10):
     raw_spx = yf.download("^GSPC", start="1929-01-01", auto_adjust=False, progress=False)
     raw_mod = yf.download(["^VIX", "^VIX3M", "^VVIX", "DX-Y.NYB", "SPY"], start="1990-01-01", auto_adjust=False, progress=False)
     sector_df = load_sector_etfs(_cache_v=_cache_v)
+    xasset_df = load_xasset_etfs(_cache_v=_cache_v)
     fred      = load_all_fred(_cache_v=_cache_v)
 
     spx_c = extract_series(raw_spx, "Close")
@@ -998,7 +1135,7 @@ def load_historical_signals(_cache_v=9):
     h["RV20"]       = h["SPX"].pct_change().rolling(20).std() * np.sqrt(252) * 100.0
     h["VRP"]        = h["VIX"] - h["RV20"]
 
-    h, _ = compute_all_signals(h, sector_df=sector_df, price_only=False)
+    h, _ = compute_all_signals(h, sector_df=sector_df, xasset_df=xasset_df, price_only=False)
     return h
 
 def build_spx_chart(df: pd.DataFrame, active_signals: list, title: str, price_only: bool = False) -> go.Figure:
@@ -1023,11 +1160,20 @@ def build_spx_chart(df: pd.DataFrame, active_signals: list, title: str, price_on
         if pts.empty:
             continue
         y_vals = pts["SPX_H"] * 1.012 if meta["side"] == "SHORT" else pts["SPX_L"] * 0.988
+        badge_texts = [
+            (get_signal_badge(sig, r)["tag"] if get_signal_badge(sig, r) else "—")
+            for _, r in pts.iterrows()
+        ]
+        custom_arr = np.column_stack([pts["SPX"].values, np.array(badge_texts, dtype=object)])
         fig.add_trace(go.Scatter(
             x=pts.index, y=y_vals, mode="markers", name=meta["label"],
             marker=dict(color=meta["color"], symbol=meta["symbol"], size=meta["size"], line=dict(width=0.9, color="#111827")),
-            hovertemplate=f"<b>{sig} (T{meta['tier']} {meta['side']})</b><br>Date: %{{x|%Y-%m-%d}}<br>Close: %{{customdata:,.2f}}<extra></extra>",
-            customdata=pts["SPX"]
+            hovertemplate=(
+                f"<b>{sig} (T{meta['tier']} {meta['side']})</b><br>"
+                "Date: %{x|%Y-%m-%d}<br>Close: %{customdata[0]:,.2f}<br>"
+                "Overlay: %{customdata[1]}<extra></extra>"
+            ),
+            customdata=custom_arr
         ), row=1, col=1)
 
     if not price_only and "VIX_Ratio" in df.columns:
@@ -1095,9 +1241,10 @@ st.sidebar.caption("Live prices refresh every 2m; shared FRED caches for 4h.")
 # ==============================================================================
 @st.fragment(run_every="2m")
 def render_dashboard():
-    df_raw    = load_live_data(_cache_v=9).copy()
-    sector_df = load_sector_etfs(_cache_v=9)
-    hist_df   = load_historical_signals(_cache_v=9)
+    df_raw    = load_live_data(_cache_v=10).copy()
+    sector_df = load_sector_etfs(_cache_v=10)
+    xasset_df = load_xasset_etfs(_cache_v=10)
+    hist_df   = load_historical_signals(_cache_v=10)
     tape      = load_intraday_tape()
     es_am_pct, es_am_date = fetch_cftc_es_am_pct()
 
@@ -1128,7 +1275,7 @@ def render_dashboard():
         df_raw.loc[idx_last, "RSI5"]      = np.clip(df_raw.loc[idx_last, "RSI5"] + sim_spx_pct * 4.5, 2.0, 98.0)
         df_raw.loc[idx_last, "RSI2"]      = np.clip(df_raw.loc[idx_last, "RSI2"] + sim_spx_pct * 8.0, 1.0, 99.0)
 
-    df, current_epi = compute_all_signals(df_raw, sector_df=sector_df, price_only=False)
+    df, current_epi = compute_all_signals(df_raw, sector_df=sector_df, xasset_df=xasset_df, price_only=False)
     last = df.iloc[-1]
     prev = df.iloc[-2]
     latest_date = df.index[-1].strftime("%Y-%m-%d")
@@ -1155,6 +1302,13 @@ def render_dashboard():
     anti_qe_l   = bool(pd.isna(liq_4w_val) or (liq_4w_val < 75.0))
     liq_drain_l = bool(pd.notna(liq_4w_val) and (liq_4w_val <= -75.0))
     liq_str     = f"{liq_4w_val:+,.0f}B" if pd.notna(liq_4w_val) else "N/A"
+
+    # Cross-Asset & Credit Live State (Causal)
+    xasset_ctg_5d  = bool(pd.notna(last.get("XAsset_Contag_5d")) and last["XAsset_Contag_5d"])
+    xasset_dash_5d = bool(pd.notna(last.get("XAsset_DashCash_5d")) and last["XAsset_DashCash_5d"])
+    hyg_below50_n  = bool(pd.notna(last.get("HYG_Below50")) and last["HYG_Below50"])
+    xasset_cnt_now = int(last["XAsset_Count"]) if pd.notna(last.get("XAsset_Count")) else 0
+    stretched_now  = [t for t in XASSET_ETFS if bool(pd.notna(last.get(f"XS_{t}")) and last[f"XS_{t}"])]
 
     # --- AUTOMATED PEAK VIX (>48) ENGINE ---
     spot_vix     = float(last["VIX"]) if sim_on else (tape["vix_now"] if tape else float(last["VIX"]))
@@ -1220,7 +1374,7 @@ def render_dashboard():
     sim_badge = " | ⚠️ **SIMULATOR ACTIVE**" if sim_on else ""
     st.caption(
         f"Updated: **{ts_str}** | Macro: **{macro_regime}** | Shock: **{shock_profile}** | "
-        f"60d Epicenter: **{current_epi}**{sim_badge}"
+        f"60d Epicenter: **{current_epi}** | XAsset Stretch: **{xasset_cnt_now}/7**{sim_badge}"
     )
 
     recent_5d = df.tail(5)
@@ -1236,13 +1390,35 @@ def render_dashboard():
     if active_t1_today:
         sides = {SIGNAL_REGISTRY[s]["side"] for s in active_t1_today}
         banner_fn = st.success if ("LONG" in sides and "SHORT" not in sides) else (st.warning if len(sides) > 1 else st.error)
+
+        sig_badge_notes = []
+        size_mult = 1.0
+        for s in active_t1_today:
+            b = get_signal_badge(s, last)
+            if b and b["bucket"] != "N/A":
+                sig_badge_notes.append(f"{s}: {b['tag']}")
+                size_mult = min(size_mult, b["size_mult"])
+
+        eff_vol_mult = last["Vol_Mult"] * size_mult
+        size_note = (
+            f"**{eff_vol_mult:.2f}x** Contagion-Capped Size (`0.5x` of {last['Vol_Mult']:.2f}x Vol-Target)"
+            if size_mult < 1.0 else
+            f"**{last['Vol_Mult']:.2f}x** Vol-Target Size (Max 1.0x)"
+        )
+        badge_suffix = f"  \n**Overlay Badges:** {' | '.join(sig_badge_notes)}" if sig_badge_notes else ""
         banner_fn(
             f"**ACTIVE TIER 1 TRIGGER ({latest_date}):** {', '.join(active_t1_today)} — "
-            f"Deploy **50% Tranche 1 at next Open (t+1)** using **{last['Vol_Mult']:.2f}x** Vol-Target Size (Max 1.0x). "
-            f"Zero fixed/trailing stops; deploy remaining 50% on Day 1–5 undercut."
+            f"Deploy **50% Tranche 1 at next Open (t+1)** using {size_note}. "
+            f"Zero fixed/trailing stops; deploy remaining 50% on Day 1–5 undercut.{badge_suffix}"
         )
     elif active_nc_today:
-        st.warning(f"**NON-CORE TRIGGER ACTIVE ({latest_date}):** {', '.join(active_nc_today)} (Toggled ON — Secondary/Context Only).")
+        nc_notes = []
+        for s in active_nc_today:
+            b = get_signal_badge(s, last)
+            if b and b["bucket"] != "N/A":
+                nc_notes.append(f"{s}: {b['tag']}")
+        nc_suffix = f" — {' | '.join(nc_notes)}" if nc_notes else ""
+        st.warning(f"**NON-CORE TRIGGER ACTIVE ({latest_date}):** {', '.join(active_nc_today)} (Toggled ON — Secondary/Context Only){nc_suffix}.")
     else:
         reg_lbl = "BEAR (< 200-DMA)" if last["SPX"] < last["SMA200"] else "BULL (> 200-DMA)"
         st.info(f"**FLAT / NO TIER 1 TRIGGER ({latest_date})** — SPX: **{last['SPX']:,.2f}** | Regime: **{reg_lbl}**.")
@@ -1279,6 +1455,16 @@ def render_dashboard():
         badges.append("`★ VVIX ROLLOVER ACTIVE` (High-Conviction Bottom Context)")
     if bool(last["Air_Pocket_Active"]):
         badges.append("`★ ATH-AVWAP AIR POCKET (<= -8%)`")
+    if xasset_ctg_5d:
+        st_lbl = f" ({', '.join(stretched_now)})" if stretched_now else ""
+        badges.append(f"`⚠️ XASSET CONTAGION 5D ({xasset_cnt_now}/7{st_lbl})` (Cap T1 Bots 0.5x | Wait on GenBot | Confirms T3 Bounces)")
+    if xasset_dash_5d:
+        badges.append("`⚡ DASH-FOR-CASH 5D (SPY+TLT+GLD)` (Favor QQQ/GLD 21d | Block ZROZ)")
+    if last["SPX"] < last["SMA200"]:
+        if hyg_below50_n:
+            badges.append("`✅ CREDIT CONFIRMS SHORTS (HYG < 50D)`")
+        else:
+            badges.append("`⚠️ CREDIT HEALTHY (HYG ≥ 50D — Short V-Bounce Risk)`")
     if recent_t1_bars and not active_t1_today:
         anc_dt, anc_sigs, _, _ = recent_t1_bars[-1]
         badges.append(f"`ACTIVE 5D WINDOW ({anc_dt.strftime('%Y-%m-%d')}): {', '.join(anc_sigs)}`")
@@ -1326,6 +1512,12 @@ def render_dashboard():
             _chk = lambda flag, text: f"- {'✅' if flag else '⬜'} {text}"
             _f = lambda val, fmt=".1f": f"{val:{fmt}}" if pd.notna(val) else "N/A"
 
+            def _badge_line(sig_name):
+                b = get_signal_badge(sig_name, last)
+                if not b or b["bucket"] == "N/A":
+                    return ""
+                return f"- **Badge:** {b['tag']}"
+
             bear_now   = bool(last["SPX"] < last["SMA200"])
             dd_60_now  = float(last["SPX"] / df["SPX"].tail(60).max() - 1.0)
             early_bear = bool((last["SPX"] < last["SMA50"]) and (last["DMA50_slope"] < 0) and ((dd_60_now <= -0.04) or (df.index[-1] >= PEAK_BYPASS_DATE)))
@@ -1350,48 +1542,53 @@ def render_dashboard():
                 k1, k2, k3 = st.columns(3)
                 with k1:
                     st.markdown("**🔥 Top_HighIBS**")
-                    st.markdown("\n".join([
+                    st.markdown("\n".join(filter(None, [
                         _chk(bear_now, f"Bear Regime: SPX < 200D ({_f(last['SMA200'], ',.0f')})"),
                         _chk(pd.notna(last["RSI2"]) and (last["RSI2"] >= 90.0), f"RSI(2) ≥ 90 ({_f(last['RSI2'])})"),
                         _chk(pd.notna(last["Close_Pos"]) and (last["Close_Pos"] >= 0.80), f"IBS ≥ 0.80 ({_f(last['Close_Pos'], '.2f')})"),
-                    ]))
+                        _badge_line("Top_HighIBS"),
+                    ])))
 
                     slope_200_ok = bool((last["DMA200_slope"] < 0) or (df.index[-1] >= PEAK_BYPASS_DATE))
                     near_200 = bool((last["SPX_H"] >= last["SMA200"] * 0.985) or (prev["SPX_H"] >= prev["SMA200"] * 0.985))
                     st.markdown("**🔴 Top_200D**")
-                    st.markdown("\n".join([
+                    st.markdown("\n".join(filter(None, [
                         _chk(bear_now, f"Bear Regime: SPX < 200D ({_f(last['SMA200'], ',.0f')})"),
                         _chk(slope_200_ok, "200D Falling (or ≥ Oct 6, 2026)"),
                         _chk(near_200, "High Tested 200D (within 1.5%)"),
                         _chk(anti_qe_l, f"Anti-QE (< +$75B): {liq_str}"),
                         _chk(red_now, "Red Close Trigger"),
-                    ]))
+                        _badge_line("Top_200D"),
+                    ])))
 
                 with k2:
                     near_100 = bool((last["SPX_H"] >= last["SMA100"] * 0.985) or (prev["SPX_H"] >= prev["SMA100"] * 0.985))
                     st.markdown("**🟠 Top_100D**")
-                    st.markdown("\n".join([
+                    st.markdown("\n".join(filter(None, [
                         _chk(bear_now and (last["DMA100_slope"] < 0), f"Bear + 100D Falling ({_f(last['SMA100'], ',.0f')})"),
                         _chk(near_100, "High Tested 100D (within 1.5%)"),
                         _chk(red_now and (last["SPX"] < last["SMA100"]), "Red Close < 100D"),
-                    ]))
+                        _badge_line("Top_100D"),
+                    ])))
 
                     st.markdown("**🎯 Top_RSI50**")
-                    st.markdown("\n".join([
+                    st.markdown("\n".join(filter(None, [
                         _chk(bear_now, "Bear Regime (< 200D)"),
                         _chk(48.0 <= prev["RSI14"] <= 56.0, f"Prior RSI(14) in 48–56 ({_f(prev['RSI14'])})"),
                         _chk((last["RSI14"] < prev["RSI14"]) and red_now, f"RSI Rolling Down ({_f(last['RSI14'])}) + Red"),
-                    ]))
+                        _badge_line("Top_RSI50"),
+                    ])))
 
                 with k3:
                     near_50 = bool((last["SPX_H"] >= last["SMA50"] * 0.99) or (prev["SPX_H"] >= prev["SMA50"] * 0.99))
                     st.markdown("**✖️ Top_50VIX**")
-                    st.markdown("\n".join([
+                    st.markdown("\n".join(filter(None, [
                         _chk(bear_now, "Bear Regime (< 200D)"),
                         _chk(near_50, f"High Tested 50D ({_f(last['SMA50'], ',.0f')})"),
                         _chk(red_now and (last["SPX"] < last["SMA50"]), "Red Close < 50D"),
                         _chk(vix_up_n, f"VIX Up ({_f(last['VIX'])} vs {_f(prev['VIX'])})"),
-                    ]))
+                        _badge_line("Top_50VIX"),
+                    ])))
 
                     vix_floor_5d = bool((gate_bear and ((df["VIX"] <= 21.0) | ((df["VIX"] <= df["VIX"].rolling(20).min()) & (df["VIX"] < df["VIX_DMA50"]))).tail(5).any()))
                     epi_exh_5d = bool(((df["SPX"].pct_change(10) > 0.02) & (df["Dyn_Epi_RS10d"] < -0.015)).tail(5).any())
@@ -1409,18 +1606,20 @@ def render_dashboard():
                     arm_t1_5d = bool(((df["VIX_Ratio"].tail(5) >= 1.05) & (df["VRP"].tail(5) >= 10.0)).any())
                     wick_t1   = bool(pd.notna(vix3m_rat) and pd.notna(vrp_val) and (vix3m_rat >= 1.10) and (vrp_val >= 8.0) and (vix_wick_val <= -8.0))
                     st.markdown("**💎 Bot_VIX_T1**")
-                    st.markdown("\n".join([
+                    st.markdown("\n".join(filter(None, [
                         _chk(arm_t1_5d, f"Armed (5d): VIX/3M ≥ 1.05 ({_f(vix3m_rat, '.2f')}) & VRP ≥ 10 ({_f(vrp_val, '+.1f')})"),
                         _chk(vix_dn_n or (vix_wick_val <= -5.0), f"Rollover: VIX Down or Wick ≤ -5% ({_f(vix_wick_val)}%)"),
                         _chk(wick_t1, "Alt Climax: Ratio ≥ 1.10 & VRP ≥ 8 & Wick ≤ -8%"),
-                    ]))
+                        _badge_line("Bot_VIX_T1"),
+                    ])))
 
                 with b2:
                     st.markdown("**💠 Bot_AirPkt**")
-                    st.markdown("\n".join([
+                    st.markdown("\n".join(filter(None, [
                         _chk(bool(last["Bot_VIX_T1"]) or bool(last["Bot_RSI14_Turn"]), "Core Bottom Fired (VIX T1 or RSI14)"),
                         _chk(bool(last["Air_Pocket_Active"]), f"Dist vs ATH-AVWAP ≤ -8% ({_f(last['Dist_AVWAP'], '+.1f')}%)"),
-                    ]))
+                        _badge_line("Bot_AirPkt"),
+                    ])))
 
                     dd_252_s = df["SPX"] / df["SPX"].rolling(252, min_periods=20).max() - 1.0
                     was_bear = bool(((dd_252_s <= -0.15) | (df["VIX"] > 30.0)).tail(45).any())
@@ -1434,22 +1633,24 @@ def render_dashboard():
                     )
                     master_pk_g = cred_pk_g if is_credit_shock_live else rate_pk_g
                     st.markdown("**🟩 Sig_Gen_Bottom**")
-                    st.markdown("\n".join([
+                    st.markdown("\n".join(filter(None, [
                         _chk(was_bear and retest_60, "Bear 45d + 60d Low Retest"),
                         _chk(vix_div_g and rsi_div_g, "VIX Lower High + RSI(14) Div"),
                         _chk(master_pk_g, f"Master Filter ({'HY OAS' if is_credit_shock_live else 'DXY/2Y'}) Peaking"),
                         _chk((last["SPX"] > last["SMA10"]) and up_now, "SPX > 10D + Green Close"),
-                    ]))
+                        _badge_line("Sig_Gen_Bottom"),
+                    ])))
 
                 with b3:
                     dd_252_t1 = float(last["SPX"] / df["SPX"].tail(252).max() - 1.0)
                     st.markdown("**⚡ Bot_Flow_VRP6**")
-                    st.markdown("\n".join([
+                    st.markdown("\n".join(filter(None, [
                         _chk((dd_252_t1 <= -0.10) or (last["VIX"] > 28.0), f"Stress: DD {_f(dd_252_t1*100)}% or VIX > 28"),
                         _chk(((last["RSI2"] < 5.0) and (prev["RSI2"] < 10.0)) or (last["RSI2"] < 2.5), f"Extreme RSI(2) ({_f(last['RSI2'])})"),
                         _chk((last["SMA20"] - last["SPX"]) >= (2.0 * last["ATR14"]), "≥ 2x ATR Below 20-DMA"),
                         _chk(pd.notna(vrp_val) and (vrp_val >= 6.0), f"VRP Gate: VRP ≥ 6 ({_f(vrp_val, '+.1f')})"),
-                    ]))
+                        _badge_line("Bot_Flow_VRP6"),
+                    ])))
 
             with ct2:
                 s1, s2, s3 = st.columns(3)
@@ -1459,7 +1660,7 @@ def render_dashboard():
                     st.markdown("**🛡️ Top_50D_Reject**")
                     st.markdown("\n".join([
                         _chk(bear_now, "Bear Regime (< 200D)"),
-                        _chk(sma50_dn_now and kiss50_3d, f"50D Falling (10d) & Kissed within 2% (3d)"),
+                        _chk(sma50_dn_now and kiss50_3d, "50D Falling (10d) & Kissed within 2% (3d)"),
                         _chk(last["SPX"] < last["SMA5"], f"Rollover Close < 5-DMA ({_f(last['SMA5'], ',.0f')})"),
                     ]))
 
@@ -1509,10 +1710,11 @@ def render_dashboard():
                 l1, l2, l3 = st.columns(3)
                 with l1:
                     st.markdown("**⚪ Bot_3Way_LowRV**")
-                    st.markdown("\n".join([
+                    st.markdown("\n".join(filter(None, [
                         _chk(last["RV20"] < 22.0, f"Low Vol: RV20 < 22% ({_f(last['RV20'])}%)"),
                         _chk(c_vix_5d and c_str_5d and c_rsi_5d, "All 3 Confluence Clauses Met (5d)"),
-                    ]))
+                        _badge_line("Bot_3Way_LowRV"),
+                    ])))
 
                     near_50_l = bool((last["SPX_H"] >= last["SMA50"] * 0.99) or (prev["SPX_H"] >= prev["SMA50"] * 0.99))
                     st.markdown("**⚪ Top_50D_Raw**")
@@ -1545,11 +1747,12 @@ def render_dashboard():
 
                     dd_252_now = float(last["SPX"] / df["SPX"].tail(252).max() - 1.0)
                     st.markdown("**⚪ Sig_Flow_Bounce (Raw)**")
-                    st.markdown("\n".join([
+                    st.markdown("\n".join(filter(None, [
                         _chk((dd_252_now <= -0.10) or (last["VIX"] > 28.0), f"Stress: DD {_f(dd_252_now*100)}% or VIX > 28"),
                         _chk(((last["RSI2"] < 5.0) and (prev["RSI2"] < 10.0)) or (last["RSI2"] < 2.5), f"Extreme RSI(2) ({_f(last['RSI2'])})"),
                         _chk((last["SMA20"] - last["SPX"]) >= (2.0 * last["ATR14"]), "≥ 2x ATR Below 20-DMA"),
-                    ]))
+                        _badge_line("Sig_Flow_Bounce"),
+                    ])))
 
     # ==========================================================================
     # TAB 2: HISTORICAL ANALOGS (US + 1990 JAPAN, 2015 & 2021-24 CHINA)
@@ -1570,7 +1773,7 @@ def render_dashboard():
             if a_ticker == "^GSPC":
                 df_analog = hist_df.loc[(hist_df.index >= a_start) & (hist_df.index <= a_end)]
             else:
-                df_analog = load_price_only_analog(a_ticker, a_start, a_end, _cache_v=9)
+                df_analog = load_price_only_analog(a_ticker, a_start, a_end, _cache_v=10)
 
             valid_analog_sigs = [s for s in active_chart_signals if not (a_price_only and SIGNAL_REGISTRY[s]["requires_vix"])]
             if not df_analog.empty:
@@ -1599,8 +1802,14 @@ def render_dashboard():
                         a_trigs = df_analog[df_analog[a_sig_pick].fillna(False)].copy()
                         a_trigs["Trade_Ret_%"] = a_sgn * a_trigs[f"Ret_{a_meta['hold']}d"]
                         a_disp = a_trigs[["SPX", "RV20", "Vol_Mult", "Trade_Ret_%"]].sort_index(ascending=False).copy()
+                        a_bmode = a_meta.get("badge_mode")
+                        if a_bmode and not a_price_only:
+                            a_disp["Overlay Badge"] = [
+                                get_signal_badge(a_sig_pick, a_trigs.loc[dt])["tag"] for dt in a_disp.index
+                            ]
                         a_disp.index = a_disp.index.strftime("%Y-%m-%d")
-                        a_disp.columns = ["Close", "RV20 %", "Vol Size", f"{a_meta['hold']}d Ret % (t+1 Open)"]
+                        a_cols = ["Close", "RV20 %", "Vol Size", f"{a_meta['hold']}d Ret % (t+1 Open)"]
+                        a_disp.columns = a_cols + (["Overlay Badge"] if (a_bmode and not a_price_only) else [])
                         st.dataframe(a_disp.round(2), width="stretch")
                 else:
                     st.caption("No toggled signals triggered in this analog window.")
@@ -1637,7 +1846,7 @@ def render_dashboard():
                 if tk == "^GSPC":
                     hsl = pd.DataFrame({"PX": hist_df["SPX"].loc[pd.Timestamp(p_dt):].head(bt_days)})
                 else:
-                    adf = load_price_only_analog(tk, p_dt, e_dt, _cache_v=9)
+                    adf = load_price_only_analog(tk, p_dt, e_dt, _cache_v=10)
                     hsl = pd.DataFrame({"PX": adf["SPX"].head(bt_days)}) if not adf.empty else pd.DataFrame()
 
                 if len(hsl) > 5:
@@ -1688,7 +1897,9 @@ def render_dashboard():
             bear_only = st.toggle("Bear Markets Only (2000, 2007, 2020, 2022)", value=False)
 
         meta = SIGNAL_REGISTRY[audit_sig]
-        st.markdown(f"**Summary:** {meta['summary']}  \n**Exact Rules:** `{meta['rules']}`")
+        b_mode = meta.get("badge_mode")
+        badge_desc = f"  \n**Overlay Badge:** `{BADGE_MODE_LABELS[b_mode]}` (2007–Present causal)" if b_mode else ""
+        st.markdown(f"**Summary:** {meta['summary']}  \n**Exact Rules:** `{meta['rules']}`{badge_desc}")
 
         sgn = -1.0 if meta["side"] == "SHORT" else 1.0
         h = meta["hold"] if hold_choice == "Default" else int(hold_choice.replace("d", ""))
@@ -1723,10 +1934,39 @@ def render_dashboard():
         m4.metric("Worst Trade", stats["Worst"])
         m5.metric("Profit Factor", stats["PF"])
 
+        # --- LIVE 2007–PRESENT OVERLAY BADGE LIFT AUDIT (EXACT PRODUCTION SIGNALS) ---
+        if b_mode and not trigs.empty:
+            trigs_07 = trigs.loc[trigs.index >= "2007-04-11"].copy()
+            if not trigs_07.empty:
+                trigs_07["_bucket"] = [get_signal_badge(audit_sig, r)["bucket"] for _, r in trigs_07.iterrows()]
+                valid_07 = trigs_07[trigs_07["_bucket"] != "N/A"]
+                if not valid_07.empty:
+                    split_rows = [
+                        {"Overlay Bucket (2007–Present)": "Baseline (All 2007+)", **summarize_returns(valid_07["Trade_Ret_%"])}
+                    ]
+                    conf_r = valid_07.loc[valid_07["_bucket"] == "CONFIRMED", "Trade_Ret_%"]
+                    other_lbl = "Size-Capped (Contagion 5+/7)" if b_mode == "xasset_half_size" else "Warned / Unconfirmed"
+                    other_r = valid_07.loc[valid_07["_bucket"] != "CONFIRMED", "Trade_Ret_%"]
+
+                    split_rows.append({"Overlay Bucket (2007–Present)": "Confirmed / Clear", **summarize_returns(conf_r)})
+                    split_rows.append({"Overlay Bucket (2007–Present)": other_lbl, **summarize_returns(other_r)})
+
+                    if b_mode == "xasset_half_size":
+                        sized_r = np.where(valid_07["_bucket"] == "SIZE_CAP", 0.5 * valid_07["Trade_Ret_%"], valid_07["Trade_Ret_%"])
+                        split_rows.append({"Overlay Bucket (2007–Present)": "Half-Sized (1.0x Clear / 0.5x Contag)", **summarize_returns(sized_r)})
+
+                    st.markdown(f"**Overlay Badge Lift ({audit_sig} | {h}d Hold | 2007–Present Causal):**")
+                    st.dataframe(pd.DataFrame(split_rows), width="stretch", hide_index=True)
+
         if not trigs.empty:
             disp = trigs[["SPX", "RV20", "Vol_Mult", "VIX_Ratio", "Trade_Ret_%"]].sort_index(ascending=False).copy()
+            if b_mode:
+                disp["Overlay Badge"] = [
+                    get_signal_badge(audit_sig, trigs.loc[dt])["tag"] for dt in disp.index
+                ]
             disp.index = disp.index.strftime("%Y-%m-%d")
-            disp.columns = ["SPX Close", "RV20 %", "Vol Size", "VIX/VIX3M", f"{h}d Ret % (t+1 Open)"]
+            base_cols = ["SPX Close", "RV20 %", "Vol Size", "VIX/VIX3M", f"{h}d Ret % (t+1 Open)"]
+            disp.columns = base_cols + (["Overlay Badge"] if b_mode else [])
             st.dataframe(disp.round(2), width="stretch")
         else:
             st.info("No triggers for this signal inside the selected filter window.")
@@ -1772,6 +2012,7 @@ def render_dashboard():
                 "Avg Ret": st_row["Avg"],
                 "Worst": st_row["Worst"],
                 "PF": st_row["PF"],
+                "Overlay": BADGE_MODE_LABELS.get(s_meta.get("badge_mode"), "—"),
                 "_pf_sort": pf_sort,
             })
 
@@ -1788,7 +2029,9 @@ def render_dashboard():
         glossary_df = pd.DataFrame([
             {
                 "Signal": k, "Tier": f"Tier {v['tier']}", "Default": "ON" if v["default_on"] else "OFF",
-                "Side": v["side"], "Hold": f"{v['hold']}d", "Summary": v["summary"], "Exact Rules": v["rules"],
+                "Side": v["side"], "Hold": f"{v['hold']}d",
+                "Overlay Badge": BADGE_MODE_LABELS.get(v.get("badge_mode"), "—"),
+                "Summary": v["summary"], "Exact Rules": v["rules"],
             }
             for k, v in SIGNAL_REGISTRY.items()
         ])
