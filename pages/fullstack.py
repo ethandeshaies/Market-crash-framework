@@ -660,7 +660,7 @@ def load_and_eval_all_assets() -> dict:
         if smh_c2_raw[i] and (i - last_c2) > 21:
             smh_c2_events[i] = True
             last_c2 = i
-    smh_c2_ev_s = pd.Series(smh_c2_events, index=days).shift(1).fillna(False)
+    smh_c2_ev_s = pd.Series(smh_c2_events, index=days).shift(1, fill_value=False).astype(bool)
 
     sig_smh = np.where(smh_lt1, 1.0, np.where(smh_s9_on, -1.0, np.where(smh_s7_on, -0.5, 0.0)))
     st_smh = np.where(
@@ -1108,7 +1108,7 @@ def _build_asset_chart(asset: dict, w_start: pd.Timestamp, use_log: bool = True)
     if len(chg) > 0:
         chg.iloc[0] = False
     ev_rows = []
-    for dt in st_s.index[chg]:
+    for dt in st_s.index[chg.to_numpy(dtype=bool)]:
         pv = float(p_s.loc[dt])
         if use_log and pv <= 0:
             continue
@@ -1117,7 +1117,7 @@ def _build_asset_chart(asset: dict, w_start: pd.Timestamp, use_log: bool = True)
 
     if asset.get("extra_events") is not None:
         lbl_ex, mask_ex = asset["extra_events"]
-        sub_m = mask_ex.reindex(p_s.index).fillna(False)
+        sub_m = mask_ex.reindex(p_s.index, fill_value=False).astype("boolean").fillna(False).to_numpy(dtype=bool)
         for dt in p_s.index[sub_m]:
             pv = float(p_s.loc[dt])
             if use_log and pv <= 0:
