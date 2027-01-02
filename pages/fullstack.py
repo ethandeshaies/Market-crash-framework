@@ -1,6 +1,4 @@
-import io
-import urllib.request
-import warnings
+=import warnings
 
 import altair as alt
 import numpy as np
@@ -25,7 +23,7 @@ alt.data_transformers.disable_max_rows()
 
 
 # ==============================================================================
-# 1. CALENDAR, FETCH & SIGNAL PRIMITIVES
+# 1. NYSE CALENDAR & EXACT PROD v2.5 / C4-ROTH SIGNAL PRIMITIVES
 # ==============================================================================
 class _NYSECal(AbstractHolidayCalendar):
     rules = [
@@ -66,6 +64,55 @@ def _sma_buf_gate(px_s: pd.Series, win: int = 200, exit_buf: float = 0.98) -> np
             on = False
         elif not on and v[i] > s[i]:
             on = True
+        out[i] = on
+    return out
+
+
+def _stretch_latch(ratio_arr: np.ndarray, hi: float = 1.20, lo: float = 1.16) -> np.ndarray:
+    out, on = np.zeros(len(ratio_arr), dtype=bool), False
+    for i in range(len(ratio_arr)):
+        v = ratio_arr[i]
+        if np.isnan(v):
+            on = False
+        elif (not on) and (v >= hi):
+            on = True
+        elif on and (v <= lo):
+            on = False
+        out[i] = on
+    return out
+
+
+def _donchian_long(px_s: pd.Series, hi_win: int = 55, lo_win: int = 20, trend_filter=None) -> np.ndarray:
+    v = px_s.values
+    hi = px_s.rolling(hi_win).max().shift(1).values
+    lo = px_s.rolling(lo_win).min().shift(1).values
+    out, on = np.zeros(len(v), dtype=bool), False
+    for i in range(max(hi_win, 50), len(v)):
+        if np.isnan(v[i]) or np.isnan(lo[i]):
+            on = False
+        elif on:
+            if v[i] < lo[i]:
+                on = False
+        else:
+            tf = True if trend_filter is None else bool(trend_filter[i])
+            if tf and (not np.isnan(hi[i])) and (v[i] > hi[i]):
+                on = True
+        out[i] = on
+    return out
+
+
+def _bull_rsi2_dip(px_s: pd.Series, tf: np.ndarray, rv20_arr: np.ndarray, max_rv: float = 60.0) -> np.ndarray:
+    v, r2, s5 = px_s.values, _calc_rsi(px_s, 2).values, px_s.rolling(5).mean().values
+    out, on, hold = np.zeros(len(v), dtype=bool), False, 0
+    for i in range(50, len(v)):
+        if np.isnan(v[i]) or np.isnan(r2[i]) or np.isnan(s5[i]):
+            on, hold = False, 0
+        elif on:
+            hold += 1
+            if (v[i] > s5[i]) or (r2[i] >= 75.0) or (hold >= 7) or (not bool(tf[i])):
+                on, hold = False, 0
+        elif bool(tf[i]) and (rv20_arr[i] < max_rv) and (r2[i] <= 15.0):
+            on, hold = True, 0
         out[i] = on
     return out
 
@@ -132,20 +179,17 @@ def _apply_deadband(raw_w: np.ndarray, band: float = 0.10) -> np.ndarray:
     return out
 
 
-def _fetch_fred(sid: str, timeout: int = 4) -> pd.Series:
-    empty = pd.Series(dtype=float, index=pd.DatetimeIndex([], dtype="datetime64[ns]"))
-    try:
-        url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}"
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            df = pd.read_csv(io.BytesIO(resp.read()), index_col=0, parse_dates=True)
-        s = pd.to_numeric(df.iloc[:, 0], errors="coerce").dropna()
-        if s.empty:
-            return empty
-        s.index = pd.to_datetime(s.index).tz_localize(None).normalize().astype("datetime64[ns]")
-        return s.sort_index()
-    except Exception:
-        return empty
+def _days_in_state(state_arr: np.ndarray) -> int:
+    if len(state_arr) == 0:
+        return 0
+    cur = state_arr[-1]
+    cnt = 0
+    for i in range(len(state_arr) - 1, -1, -1):
+        if state_arr[i] == cur:
+            cnt += 1
+        else:
+            break
+    return cnt
 
 
 def _calc_metrics(ret_s: pd.Series, rf_s: pd.Series) -> dict:
@@ -165,18 +209,18 @@ def _calc_metrics(ret_s: pd.Series, rf_s: pd.Series) -> dict:
 
 
 # ==============================================================================
-# 2. CACHED DATA & ALL-16 STANDALONE ASSET SIGNAL BUILDER
+# 2. CACHED DATA & ALL-16 EXACT PROD v2.5 / C4-ROTH / FULL-STACK SIGNAL ENGINE
 # ==============================================================================
 @st.cache_data(ttl=1800, show_spinner="Loading Full-Stack Asset Universe (1999–Present)...")
 def load_and_eval_all_assets() -> dict:
     tkrs = sorted(set([
-        "SPY", "QQQ", "RSP", "IWM", "IJR", "^RUT",
-        "SMH", "^SOX", "XLK", "XLF", "XLY", "XLE", "XLI", "XLV", "XLP", "XLU", "XLB",
+        "SPY", "QQQ", "QLD", "QID", "IWM", "IJR", "^RUT", "^NDX", "^GSPC",
+        "SMH", "^SOX", "XLB", "XLE",
         "GLD", "GC=F", "GDX", "^XAU", "SLV", "SI=F",
         "ZROZ", "TLT", "VUSTX", "IEF", "VFITX", "ANGL", "HYG", "VWEHX", "BIZD",
         "XME", "DBC", "PDBC", "COPX", "FCX", "HG=F", "BNO", "USO", "CL=F",
-        "USDU", "UUP", "DX-Y.NYB", "^FVX", "^TNX",
-        "IBIT", "BTC-USD", "^VIX", "^IRX", "^N225", "^KS11", "^TWII", "^AEX",
+        "USDU", "UUP", "DX-Y.NYB", "^FVX",
+        "IBIT", "BITU", "BTC-USD", "^VIX", "^VIX3M", "^IRX",
     ]))
     raw = yf.download(tkrs, start="1999-03-15", auto_adjust=True, progress=False, threads=True)
     if raw is None or raw.empty:
@@ -196,13 +240,22 @@ def load_and_eval_all_assets() -> dict:
     rf_ann = align(c_all["^IRX"]).bfill().fillna(2.0).clip(lower=0.0) / 100.0
     rf_d = (1.0 + rf_ann) ** (1.0 / 252.0) - 1.0
 
-    def stitch_px(chain: list[str], anchor: str = None) -> pd.Series:
+    # NYSE month-end calendar for exact GLD & ZROZ schedules
+    cal = pd.date_range(days[0], days[-1] + pd.offsets.MonthEnd(2), freq=_NYSE_BDAY)
+    rem_cal = pd.Series(cal, index=cal).groupby([cal.year, cal.month]).cumcount(ascending=False) + 1
+    rem_today = rem_cal.reindex(days, method="bfill").fillna(99).values
+    rem_next = rem_cal.reindex(days + _NYSE_BDAY, method="bfill").fillna(99).values
+
+    def stitch_r(chain: list[str]) -> pd.Series:
         r = pd.Series(np.nan, index=days)
         for t in chain:
             if t in c_all.columns and not c_all[t].dropna().empty:
                 r = r.combine_first(c_all[t].reindex(days).pct_change(fill_method=None))
-        s = (1.0 + r.fillna(0.0)).cumprod() * 100.0
-        p_end = live_px.get(anchor or chain[0], np.nan)
+        return r.fillna(0.0)
+
+    def to_px(r_s: pd.Series, anchor_tkr: str) -> pd.Series:
+        s = (1.0 + r_s.fillna(0.0)).cumprod() * 100.0
+        p_end = live_px.get(anchor_tkr, np.nan)
         if pd.notna(p_end) and p_end > 0 and s.iloc[-1] > 0:
             s = s * (p_end / s.iloc[-1])
         return s
@@ -211,126 +264,277 @@ def load_and_eval_all_assets() -> dict:
         s = c_all[tkr].reindex(days).ffill()
         return s.where((s / s.rolling(5, min_periods=1).median() - 1.0).abs() <= max_dev, np.nan).ffill().bfill()
 
-    # Core stitched price series (scaled to live ETF close)
-    sec9 = ["XLK", "XLF", "XLY", "XLE", "XLI", "XLV", "XLP", "XLU", "XLB"]
-    r_rsp = c_all["RSP"].reindex(days).pct_change(fill_method=None).combine_first(
-        pd.concat([c_all[s].reindex(days).pct_change(fill_method=None) for s in sec9 if s in c_all.columns], axis=1).mean(axis=1)
+    # Core return & price series (100% aligned to Prod v2.5 / C4-Roth)
+    r_spy = stitch_r(["SPY"])
+    r_qqq = stitch_r(["QQQ", "^NDX"])
+    r_qld = c_all["QLD"].reindex(days).pct_change(fill_method=None).combine_first(
+        2.0 * r_qqq - rf_d - 0.0095 / 252.0
+    ).clip(-0.95, 0.95).fillna(0.0)
+    r_qid = c_all["QID"].reindex(days).pct_change(fill_method=None).combine_first(
+        -2.0 * r_qqq + rf_d - 0.0140 / 252.0
+    ).clip(-0.95, 0.95).fillna(0.0)
+    r_gld = stitch_r(["GLD", "GC=F", "^XAU"])
+    r_zroz = c_all["ZROZ"].reindex(days).pct_change(fill_method=None).combine_first(
+        (rf_d + 1.55 * (c_all["TLT"].reindex(days).pct_change(fill_method=None) - rf_d)).combine_first(
+            rf_d + 1.75 * (c_all["VUSTX"].reindex(days).pct_change(fill_method=None) - rf_d)
+        )
     ).fillna(0.0)
-    rsp_s = (1.0 + r_rsp).cumprod() * 100.0
-    if "RSP" in live_px and rsp_s.iloc[-1] > 0:
-        rsp_s *= (live_px["RSP"] / rsp_s.iloc[-1])
-
-    oil_s = stitch_px(["BNO", "USO", "CL=F", "XLE"], "BNO")
-    gld_s = stitch_px(["GLD", "GC=F", "^XAU"], "GLD")
-    hg_s = stitch_px(["HG=F", "FCX"], "HG=F")
-
-    r_comm = (oil_s.pct_change().fillna(0.0) + gld_s.pct_change().fillna(0.0) + hg_s.pct_change().fillna(0.0)) / 3.0
+    r_ief = stitch_r(["IEF", "VFITX"])
+    r_hyg = stitch_r(["HYG", "VWEHX"])
+    r_angl = stitch_r(["ANGL", "HYG", "VWEHX"])
+    r_bizd = stitch_r(["BIZD", "HYG", "VWEHX"])
+    r_iwm = stitch_r(["IWM", "^RUT"])
+    r_ijr = stitch_r(["IJR", "IWM", "^RUT"])
+    r_smh = stitch_r(["SMH", "^SOX"])
+    r_xme, r_copx, r_gdx = stitch_r(["XME", "XLB"]), stitch_r(["COPX", "FCX"]), stitch_r(["GDX", "^XAU"])
+    r_slv, r_xle = stitch_r(["SLV", "SI=F", "^XAU"]), stitch_r(["XLE"])
+    r_hg = c_all["HG=F"].reindex(days).pct_change(fill_method=None).clip(-0.15, 0.15).combine_first(
+        c_all["FCX"].reindex(days).pct_change(fill_method=None)
+    ).fillna(0.0)
+    r_bno = c_all["BNO"].reindex(days).pct_change(fill_method=None).combine_first(
+        c_all["USO"].reindex(days).pct_change(fill_method=None)
+    ).combine_first(
+        c_all["CL=F"].reindex(days).pct_change(fill_method=None).clip(-0.30, 0.30) + rf_d - 0.0075 / 252.0
+    ).combine_first(r_xle).fillna(0.0)
     r_pdbc = c_all["PDBC"].reindex(days).pct_change(fill_method=None).combine_first(
         c_all["DBC"].reindex(days).pct_change(fill_method=None)
-    ).combine_first(r_comm).fillna(0.0)
-    pdbc_s = (1.0 + r_pdbc).cumprod() * 100.0
-    if "PDBC" in live_px and pdbc_s.iloc[-1] > 0:
-        pdbc_s *= (live_px["PDBC"] / pdbc_s.iloc[-1])
-
-    r_dxy_tr = despike("DX-Y.NYB", 0.06).pct_change(fill_method=None).clip(-0.06, 0.06) + rf_d - 0.0075 / 252.0
+    ).combine_first((r_bno + r_gld + r_hg) / 3.0).fillna(0.0)
     r_usdu = c_all["USDU"].reindex(days).pct_change(fill_method=None).combine_first(
         c_all["UUP"].reindex(days).pct_change(fill_method=None)
-    ).combine_first(r_dxy_tr).fillna(0.0)
-    usdu_s = (1.0 + r_usdu).cumprod() * 100.0
-    if "USDU" in live_px and usdu_s.iloc[-1] > 0:
-        usdu_s *= (live_px["USDU"] / usdu_s.iloc[-1])
+    ).combine_first(
+        despike("DX-Y.NYB", 0.06).pct_change(fill_method=None).clip(-0.06, 0.06) + rf_d - 0.0075 / 252.0
+    ).fillna(0.0)
 
-    # BTC: strictly live BTC-USD (NO GDX pre-2014 stitching)
+    # BTC: live BTC-USD / IBIT & BITU (strictly 2015-07-15+ for signal validity)
     btc_raw = c_all["BTC-USD"].reindex(days).ffill() if "BTC-USD" in c_all.columns else pd.Series(np.nan, index=days)
+    fb = btc_raw.first_valid_index()
+    r_btc1 = (c_all["IBIT"].reindex(days).pct_change(fill_method=None) if "IBIT" in c_all.columns else pd.Series(np.nan, index=days)).combine_first(
+        btc_raw.pct_change(fill_method=None)
+    )
+    if fb is not None:
+        r_btc1.loc[fb] = 0.0
+        r_btc1.loc[r_btc1.index < fb] = np.nan
+    r_btc2 = (c_all["BITU"].reindex(days).pct_change(fill_method=None) if "BITU" in c_all.columns else pd.Series(np.nan, index=days)).combine_first(
+        (2.0 * r_btc1 - rf_d - 0.0173 / 252.0).clip(lower=-0.95)
+    )
     btc_valid_start = pd.Timestamp("2015-07-15")
 
     px = {
         "SPY":  align(c_all["SPY"]),
         "QQQ":  align(c_all["QQQ"]),
-        "RSP":  rsp_s,
-        "IWM":  stitch_px(["IWM", "^RUT"], "IWM"),
-        "IJR":  stitch_px(["IJR", "IWM", "^RUT"], "IJR"),
-        "SMH":  stitch_px(["SMH", "^SOX"], "SMH"),
-        "GLD":  gld_s,
-        "GDX":  stitch_px(["GDX", "^XAU"], "GDX"),
-        "SLV":  stitch_px(["SLV", "SI=F", "^XAU"], "SLV"),
-        "ZROZ": stitch_px(["ZROZ", "TLT", "VUSTX"], "ZROZ"),
-        "IEF":  stitch_px(["IEF", "VFITX"], "IEF"),
-        "HYG":  stitch_px(["HYG", "VWEHX"], "HYG"),
-        "ANGL": stitch_px(["ANGL", "HYG", "VWEHX"], "ANGL"),
-        "BIZD": stitch_px(["BIZD", "HYG", "VWEHX"], "BIZD"),
-        "XME":  stitch_px(["XME", "XLB"], "XME"),
-        "PDBC": pdbc_s,
-        "COPX": stitch_px(["COPX", "FCX"], "COPX"),
-        "HG":   hg_s,
-        "BNO":  oil_s,
+        "IWM":  to_px(r_iwm, "IWM"),
+        "IJR":  to_px(r_ijr, "IJR"),
+        "SMH":  to_px(r_smh, "SMH"),
+        "GLD":  to_px(r_gld, "GLD"),
+        "GDX":  to_px(r_gdx, "GDX"),
+        "SLV":  to_px(r_slv, "SLV"),
+        "ZROZ": to_px(r_zroz, "ZROZ"),
+        "IEF":  to_px(r_ief, "IEF"),
+        "HYG":  to_px(r_hyg, "HYG"),
+        "ANGL": to_px(r_angl, "ANGL"),
+        "BIZD": to_px(r_bizd, "BIZD"),
+        "XME":  to_px(r_xme, "XME"),
+        "PDBC": to_px(r_pdbc, "PDBC"),
+        "COPX": to_px(r_copx, "COPX"),
+        "HG":   to_px(r_hg, "HG=F"),
+        "BNO":  to_px(r_bno, "BNO"),
         "XLE":  align(c_all["XLE"]),
         "BTC":  btc_raw,
-        "USDU": usdu_s,
+        "USDU": to_px(r_usdu, "USDU"),
         "VIX":  align(c_all["^VIX"]).bfill(),
+        "VIX_H": align(h_all["^VIX"]).fillna(align(c_all["^VIX"])).bfill(),
+        "VIX3M": align(c_all["^VIX3M"]).combine_first(align(c_all["^VIX"]).rolling(63, min_periods=20).mean().clip(lower=14.0) * 1.05).bfill(),
         "FVX":  despike("^FVX", 0.25),
-        "TNX":  despike("^TNX", 0.25),
     }
 
-    # v4.2 Structural Score (for QQQ 2_DIAL) — FRED w/ automatic Yahoo-native fallback
-    hy_oas, bb_oas, tips10 = _fetch_fred("BAMLH0A0HYM2") * 100.0, _fetch_fred("BAMLH0A1HYBB") * 100.0, _fetch_fred("DFII10")
-    fred_ok = all(len(s) > 100 for s in [hy_oas, bb_oas, tips10])
-    hyg_ief = px["HYG"] / px["IEF"].replace(0, np.nan)
-
-    if fred_ok:
-        hy_pct = (hy_oas.rolling(756, min_periods=60).rank(pct=True) * 100.0).reindex(days, method="ffill").shift(1)
-        bb_pct = (bb_oas.rolling(756, min_periods=60).rank(pct=True) * 100.0).reindex(days, method="ffill").shift(1)
-        bb_bps = bb_oas.reindex(days, method="ffill").shift(1)
-        t10_s = tips10.reindex(days, method="ffill").shift(1)
-        p4_real = ((t10_s >= 2.0) | ((t10_s - t10_s.rolling(504, min_periods=60).min()) >= 1.25)).fillna(False).astype(float) * 6.0
-        p4_bb = ((bb_pct >= 75.0) | (bb_bps >= 200.0)).fillna(False).astype(float) * 3.0
-        p4_liq = (hy_pct >= 75.0).fillna(False).astype(float) * 3.0
-    else:
-        cr_rank = ((1.0 / hyg_ief).rolling(756, min_periods=60).rank(pct=True) * 100.0).shift(1)
-        tnx_chg = (px["TNX"] - px["TNX"].rolling(504, min_periods=60).min()).shift(1)
-        p4_real = ((px["TNX"].shift(1) >= 4.25) | (tnx_chg >= 1.50)).fillna(False).astype(float) * 6.0
-        p4_bb = (cr_rank >= 75.0).fillna(False).astype(float) * 3.0
-        p4_liq = (cr_rank >= 80.0).fillna(False).astype(float) * 3.0
-
-    rsp_spy = px["RSP"] / px["SPY"]
-    p2_br = (((rsp_spy <= rsp_spy.rolling(63).max() * 0.97) & (rsp_spy < rsp_spy.rolling(50).mean())) | (rsp_spy < rsp_spy.rolling(200).mean())).fillna(False).astype(float) * 8.0
-    can_brk = pd.Series(0.0, index=days)
-    for tk in ["^N225", "^KS11", "^TWII", "^AEX"]:
-        if tk in c_all.columns and not c_all[tk].dropna().empty:
-            cs = align(c_all[tk])
-            can_brk += ((cs < cs.rolling(200).mean()) | ((cs / cs.rolling(252, min_periods=20).max() - 1.0) <= -0.08)).fillna(False).astype(float)
-    p4_bizd = (px["BIZD"] < px["BIZD"].rolling(50).mean()).fillna(False).astype(float) * 4.0
-    v42_pct = (((p2_br + (can_brk * 3.0).clip(upper=12.0) + p4_real + p4_bizd + p4_bb + p4_liq) / 36.0) * 100.0).fillna(0.0).values
-    dial_mult = np.clip(1.0 - 0.75 * np.maximum(0.0, v42_pct - 50.0) / 50.0, 0.25, 1.0)
-
     # Shared Credit Primitives
+    hyg_ief = px["HYG"] / px["IEF"].replace(0, np.nan)
     cr_dd63 = hyg_ief / hyg_ief.rolling(63).max() - 1.0
     cr_dd20_min = cr_dd63.rolling(20).min().fillna(0.0).values
     cr_h5 = (hyg_ief > hyg_ief.rolling(5).mean()).fillna(False).values
     cr_h10 = (hyg_ief > hyg_ief.rolling(10).mean()).fillna(False).values
+    cred_weak_20 = (hyg_ief < hyg_ief.rolling(20).mean()).fillna(False).values
+    hyg_ief_vs20_pct = float((hyg_ief.iloc[-1] / hyg_ief.rolling(20).mean().iloc[-1] - 1.0) * 100.0)
     cr_shock_5d = hyg_ief.pct_change(5).fillna(0.0).values
     cred_shock = (cr_shock_5d <= -0.025)
     vix_arr = px["VIX"].values
 
-    # --------------------------------------------------------------------------
-    # COMPUTE ALL 16 STANDALONE ASSET SIGNALS
-    # --------------------------------------------------------------------------
-    # 1. QQQ
-    q_200 = _sma_buf_gate(px["QQQ"], 200, 0.98)
-    sig_qqq = q_200.astype(float) * dial_mult
-    st_qqq = np.where(~q_200, "OFF", np.where(dial_mult < 0.99, "DIAL", "ON"))
+    # ==========================================================================
+    # COMPUTE EXACT PROD v2.5 / C4-ROTH / FULL-STACK SIGNALS (DEPENDENCY ORDER)
+    # ==========================================================================
 
-    # 2. GLD
-    g_200 = _sma_buf_gate(px["GLD"], 200, 0.98)
-    sig_gld = g_200.astype(float)
-    st_gld = np.where(g_200, "ON", "OFF")
+    # --- 16. USDU (Dual MA + ^FVX > 75D x Weekly VT6 w/ 10% Deadband) ---
+    fvx_s75 = px["FVX"].rolling(75).mean().values
+    fvx_up = (px["FVX"].values > fvx_s75)
+    us_s50, us_s200 = px["USDU"].rolling(50).mean().values, px["USDU"].rolling(200).mean().values
+    us_dual = (us_s50 > us_s200) & (px["USDU"].values > us_s50)
+    us_vt6 = _weekly_vt(r_usdu, 6.0, 0.25)
+    sig_usdu = _apply_deadband(np.where(fvx_up & us_dual, 1.0, 0.0) * us_vt6, band=0.10)
+    usdu_on = (sig_usdu > 0.01)
+    st_usdu = np.where(~usdu_on, "OFF", np.where(sig_usdu < 0.99, "SCALED", "ON"))
 
-    # 3. ZROZ
-    z_210 = (px["ZROZ"] > px["ZROZ"].rolling(210).mean()).fillna(False).values
-    sig_zroz = z_210.astype(float)
-    st_zroz = np.where(z_210, "ON", "OFF")
+    # --- 2. GLD (Prod v2.5 Monthly 2-of-3 x 15%/RV20 + [T3] 1.5x Mid-Month Brake) ---
+    g_c, g_s210 = px["GLD"].values, px["GLD"].rolling(210).mean().values
+    g_r126, g_r252 = px["GLD"].pct_change(126, fill_method=None).values, px["GLD"].pct_change(252, fill_method=None).values
+    g_rv20 = (r_gld.rolling(20).std() * np.sqrt(252) * 100.0).values
+    sig_gld, g_t3_eod = np.zeros(n), np.zeros(n, dtype=bool)
+    cur_g, lg_rv, locked_g_vm = 0.0, 15.0, 1.0
+    for i in range(251, n):
+        if rem_today[i] == 1:
+            vts = float(g_r126[i] > 0) + float(g_c[i] > g_s210[i]) + float(g_r252[i] > 0)
+            rvp = g_rv20[i] if (g_rv20[i] > 0 and not np.isnan(g_rv20[i])) else 15.0
+            lg_rv = rvp
+            locked_g_vm = float(np.clip(15.0 / rvp, 0.25, 1.00))
+            cur_g = (1.0 if vts >= 2.0 else 0.0) * locked_g_vm
+        elif cur_g > 0.0 and (not np.isnan(g_rv20[i])) and (g_rv20[i] >= 1.5 * lg_rv):
+            new_g = min(cur_g, float(np.clip(15.0 / g_rv20[i], 0.25, 1.00)))
+            if new_g < cur_g - 1e-6:
+                g_t3_eod[i] = True
+            cur_g = new_g
+        sig_gld[i] = cur_g
+    st_gld = np.where(sig_gld <= 0.01, "OFF", np.where(g_t3_eod, "T3_TRIM", np.where(sig_gld < 0.99, "SCALED", "ON")))
+    g_votes_now = int(g_r126[-1] > 0) + int(g_c[-1] > g_s210[-1]) + int(g_r252[-1] > 0)
+    g_vm_preview = float(np.clip(15.0 / g_rv20[-1], 0.25, 1.00)) if (g_rv20[-1] > 0 and not np.isnan(g_rv20[-1])) else 1.0
 
-    # 4. ANGL
+    # --- 3. ZROZ (Prod v2.5 Monthly 210D x 15%/RV20 + [T3] + Last-5d + Vol-Gated IBS) ---
+    z_c, z_s210, z_s3 = px["ZROZ"].values, px["ZROZ"].rolling(210).mean().values, px["ZROZ"].rolling(3).mean().values
+    z_ibs = (
+        (c_all["ZROZ"].reindex(days) - l_all["ZROZ"].reindex(days))
+        / (h_all["ZROZ"].reindex(days) - l_all["ZROZ"].reindex(days)).replace(0, np.nan)
+    ).combine_first(
+        (c_all["TLT"].reindex(days) - l_all["TLT"].reindex(days))
+        / (h_all["TLT"].reindex(days) - l_all["TLT"].reindex(days)).replace(0, np.nan)
+    ).fillna(0.5).values
+    z_rsi2 = _calc_rsi(px["ZROZ"], 2).values
+    z_rv20 = (r_zroz.rolling(20).std() * np.sqrt(252) * 100.0).values
+    z_anc_eod, z_t3_eod = np.zeros(n), np.zeros(n, dtype=bool)
+    cur_z, lz_rv, locked_z_vm = 0.0, 15.0, 1.0
+    for i in range(251, n):
+        if rem_today[i] == 1 and not np.isnan(z_s210[i]):
+            rvp = z_rv20[i] if (z_rv20[i] > 0 and not np.isnan(z_rv20[i])) else 15.0
+            lz_rv = rvp
+            locked_z_vm = float(np.clip(15.0 / rvp, 0.25, 1.00))
+            cur_z = float(z_c[i] > z_s210[i]) * locked_z_vm
+        elif cur_z > 0.0 and (not np.isnan(z_rv20[i])) and (z_rv20[i] >= 1.5 * lz_rv):
+            new_z = min(cur_z, float(np.clip(15.0 / z_rv20[i], 0.25, 1.00)))
+            if new_z < cur_z - 1e-6:
+                z_t3_eod[i] = True
+            cur_z = new_z
+        z_anc_eod[i] = cur_z
+
+    z_step_eod, z_dip_eod, so, db = np.zeros(n, dtype=bool), np.zeros(n, dtype=bool), False, False
+    for i in range(251, n):
+        if not np.isnan(z_rv20[i]):
+            vok = z_rv20[i] >= 18.0
+            if not so and vok and z_ibs[i] >= 0.85 and z_rsi2[i] >= 90.0:
+                so = True
+            elif so and z_c[i] < z_s3[i]:
+                so = False
+            if not db and vok and z_ibs[i] <= 0.15 and z_rsi2[i] <= 10.0:
+                db = True
+            elif db and z_ibs[i] > 0.75:
+                db = False
+        z_step_eod[i], z_dip_eod[i] = so, db
+
+    z_last5_eod = rem_next <= 5
+    sig_zroz = np.where(z_step_eod, 0.0, np.where(z_dip_eod, 1.0, np.where(z_last5_eod, 1.0, z_anc_eod)))
+    st_zroz = np.where(
+        z_step_eod, "OB_OUT",
+        np.where(z_dip_eod, "DIP_BUY",
+                 np.where(z_last5_eod, "LAST5",
+                          np.where(z_anc_eod <= 0.01, "OFF",
+                                   np.where(z_t3_eod, "T3_TRIM",
+                                            np.where(z_anc_eod < 0.99, "SCALED", "ON"))))),
+    )
+
+    # --- 1. QQQ (Exact Prod v2.5 CleanStack: 200D+2% + v2.2 + RV10/20 + [T2-Credit] + Stretch + 50% QID + Bot_VIX_T1) ---
+    q_c = px["QQQ"].values
+    q_sma3, q_sma50, q_sma200 = px["QQQ"].rolling(3).mean().values, px["QQQ"].rolling(50).mean().values, px["QQQ"].rolling(200).mean().values
+    q_rsi2 = _calc_rsi(px["QQQ"], 2).values
+    q_ibs = (
+        (c_all["QQQ"].reindex(days) - l_all["QQQ"].reindex(days))
+        / (h_all["QQQ"].reindex(days) - l_all["QQQ"].reindex(days)).replace(0, np.nan)
+    ).fillna(0.5).values
+    q_v20 = (r_qqq.rolling(20).std() * np.sqrt(252)).fillna(0.18).values
+    q_v10 = (r_qqq.rolling(10).std() * np.sqrt(252)).fillna(0.18).values
+    q_spy5 = (px["QQQ"] / px["SPY"]).pct_change(5, fill_method=None).fillna(0.0).values
+    is_opex = pd.Series((days.weekday == 4) & (days.day >= 15) & (days.day <= 21), index=days)
+    post_opex = pd.Series(False, index=days)
+    for k in range(1, 6):
+        post_opex |= is_opex.shift(k, fill_value=False)
+
+    sig_q_sh = (((q_spy5 > 0.020) & (q_rsi2 >= 90.0) & (q_ibs >= 0.70)) | (post_opex.values & (q_rsi2 >= 90.0) & (q_ibs >= 0.80)))
+
+    spy_rv20 = (r_spy.rolling(20).std() * np.sqrt(252) * 100.0).fillna(15.0)
+    vrp = px["VIX"] - spy_rv20
+    vix_rat = px["VIX"] / px["VIX3M"].replace(0, np.nan)
+    vix_wk = (px["VIX"] / px["VIX_H"].replace(0, np.nan) - 1.0) * 100.0
+    vix_dn = (px["VIX"] < px["VIX"].shift(1)).fillna(False)
+    arm_5d = ((vix_rat >= 1.05) & (vrp >= 10.0)).fillna(False).rolling(5).max().fillna(0).astype(bool)
+    sig_bot_vix = ((arm_5d & (vix_dn | (vix_wk <= -5.0).fillna(False))) | ((vix_rat >= 1.10) & (vrp >= 8.0) & (vix_wk <= -8.0)).fillna(False)).values
+
+    q_bull = _sma_buf_gate(px["QQQ"], 200, 0.98)
+    br63 = (px["IWM"] / px["SPY"]).pct_change(63, fill_method=None).fillna(0.0).values
+    v22_cash = np.where(np.isnan(q_sma50), False, q_c < q_sma50) & (br63 < -0.05)
+    q_hvol = (q_v20 > 0.25) | (q_v10 > 0.25)
+
+    q_short_eod, q_sh_hd, in_sh, hd = np.zeros(n, dtype=bool), np.zeros(n, dtype=int), False, 0
+    for i in range(200, n):
+        if not in_sh and sig_q_sh[i]:
+            in_sh, hd = True, 0
+        elif in_sh:
+            hd += 1
+            if q_c[i] < q_sma3[i] or hd >= 10:
+                in_sh, hd = False, 0
+        q_short_eod[i], q_sh_hd[i] = in_sh, hd
+
+    q_bot_eod, q_bot_rem, rem_b = np.zeros(n, dtype=bool), np.zeros(n, dtype=int), 0
+    for i in range(200, n):
+        if rem_b > 0:
+            rem_b -= 1
+            if q_bull[i]:
+                rem_b = 0
+        if rem_b == 0 and (~q_bull[i]) and sig_bot_vix[i]:
+            rem_b = 21
+        q_bot_eod[i], q_bot_rem[i] = rem_b > 0, rem_b
+
+    q_base = np.where(q_short_eod, -1, np.where(q_bull, np.where(v22_cash, 0, np.where(q_hvol, 1, 2)), np.where(q_bot_eod, 3, 0)))
+    t2_active = (z_anc_eod <= 0.01) & usdu_on & cred_weak_20
+    t2_fired = (q_base == 2) & t2_active
+    q_state_eod = np.where(t2_fired, 1, q_base)
+
+    q_ratio_200 = np.where(np.isnan(q_sma200) | (q_sma200 <= 0), np.nan, q_c / q_sma200)
+    str_lat = _stretch_latch(q_ratio_200, 1.20, 1.16)
+    str_fired = (q_state_eod == 2) & str_lat
+
+    st_qqq = np.where(
+        q_state_eod == -1, "SHORT_QID",
+        np.where(q_state_eod == 2, np.where(str_fired, "2X_STRETCH", "2X_QLD"),
+                 np.where(q_state_eod == 1, np.where(t2_fired, "1X_T2", "1X_VOL"),
+                          np.where(q_state_eod == 3, "BOT_VIX",
+                                   np.where(q_bull & v22_cash, "V22_CASH", "OFF")))),
+    )
+    # Effective notional exposure for QQQ CleanStack (-1.0 = 50% QID, 1.23 = 40/65 Stretch QLD, 2.0 = 2x QLD)
+    sig_qqq = np.where(
+        q_state_eod == -1, -1.0,
+        np.where(q_state_eod == 2, np.where(str_fired, 1.23, 2.0),
+                 np.where((q_state_eod == 1) | (q_state_eod == 3), 1.0, 0.0)),
+    )
+    # Exact standalone Sleeve 1 return (strict t-1)
+    q_st_h = np.roll(q_state_eod, 1); q_st_h[:252] = 0
+    q_str_h = np.roll(str_fired, 1); q_str_h[:252] = False
+    q_sw = ((np.diff(q_st_h, prepend=q_st_h[0]) != 0) & (q_st_h != 0)).astype(float)
+    r_qqq_sys = pd.Series(
+        np.where(
+            q_st_h == 2,
+            np.where(q_str_h, (40.0 / 65.0) * r_qld.values + (25.0 / 65.0) * rf_d.values, r_qld.values),
+            np.where((q_st_h == 1) | (q_st_h == 3), r_qqq.values,
+                     np.where(q_st_h == -1, 0.50 * r_qid.values + 0.50 * rf_d.values, rf_d.values)),
+        ) - (q_sw * 10.0 / 10000.0),
+        index=days,
+    )
+
+    # --- 4. ANGL (200D+2% + FIX1 + FastExit + OB12) ---
     a_200 = _sma_buf_gate(px["ANGL"], 200, 0.98)
     a_f1, a_lat = _build_latch(
         a_200,
@@ -342,7 +546,7 @@ def load_and_eval_all_assets() -> dict:
     sig_angl = np.where(a_fast | a_ob, 0.0, a_f1.astype(float))
     st_angl = np.where(a_fast & a_f1, "FAST", np.where(a_ob & a_f1, "OB", np.where(a_lat, "LATCH", np.where(a_f1, "ON", "OFF"))))
 
-    # 5. BIZD (Patched: HYG/IEF > 50D + Self 200D+2% Buf + FIX2 + FastExit + OB22)
+    # --- 5. BIZD (HYG/IEF>50D + Self 200D+2% + FIX2 + FastExit + OB22) ---
     b_rat_ok = (hyg_ief > hyg_ief.rolling(50).mean()).fillna(False).values
     b_200 = _sma_buf_gate(px["BIZD"], 200, 0.98)
     b_f2, b_lat = _build_latch(
@@ -355,7 +559,7 @@ def load_and_eval_all_assets() -> dict:
     sig_bizd = np.where(b_fast | b_ob, 0.0, b_f2.astype(float))
     st_bizd = np.where(b_fast & b_f2, "FAST", np.where(b_ob & b_f2, "OB", np.where(b_lat, "LATCH", np.where(b_f2, "ON", "OFF"))))
 
-    # 6. IJR (IWM 200D+Buf + FIX2 + OB28)
+    # --- 6. IJR (IWM 200D+2% + FIX2 + OB28) ---
     i_200 = _sma_buf_gate(px["IWM"], 200, 0.98)
     i_f2, i_lat = _build_latch(
         i_200,
@@ -366,7 +570,7 @@ def load_and_eval_all_assets() -> dict:
     sig_ijr = np.where(i_ob, 0.0, i_f2.astype(float))
     st_ijr = np.where(i_ob & i_f2, "OB", np.where(i_lat, "LATCH", np.where(i_f2, "ON", "OFF")))
 
-    # 7. XME (200D+Buf + FIX2 + OB38)
+    # --- 7. XME (200D+2% + FIX2 + OB38) & 8. PDBC (XME-Gated REFL 50%) ---
     x_200 = _sma_buf_gate(px["XME"], 200, 0.98)
     x_f2, x_lat = _build_latch(
         x_200,
@@ -376,13 +580,9 @@ def load_and_eval_all_assets() -> dict:
     x_ob, x_rv20, x_r2, x_r14, x_ibs = _vol_ob_cutter(px["XME"], c_all, h_all, l_all, days, "XME", 38.0)
     sig_xme = np.where(x_ob, 0.0, x_f2.astype(float))
     st_xme = np.where(x_ob & x_f2, "OB", np.where(x_lat, "LATCH", np.where(x_f2, "ON", "OFF")))
-
-    # 8. PDBC / DBC (XME-Gated REFL 50%; also track own 200D+Buf for reference)
     pdbc_own_200 = _sma_buf_gate(px["PDBC"], 200, 0.98)
-    sig_pdbc = sig_xme.copy()
-    st_pdbc = st_xme.copy()
 
-    # 9. COPX (HG=F 200D+Buf + FIX2 x Cu/Oil > 100D)
+    # --- 9. COPX (HG=F 200D+2% + FIX2 x Cu/Oil > 100D) ---
     hg_200 = _sma_buf_gate(px["HG"], 200, 0.98)
     hg_f2, hg_lat = _build_latch(
         hg_200,
@@ -394,16 +594,12 @@ def load_and_eval_all_assets() -> dict:
     sig_copx = hg_f2.astype(float) * np.where(cu_oil_ok, 1.0, 0.5)
     st_copx = np.where(~hg_f2, "OFF", np.where(~cu_oil_ok, "HALF", np.where(hg_lat, "LATCH", "ON")))
 
-    # 10. BNO (ST3 2-of-3: 63d, 200D+Buf, 252d)
+    # --- 10. GDX Crisis Sniper (BNO ST3 OFF + VIX >= 32 Rollover) ---
     bno_v1 = (px["BNO"].pct_change(63) > 0).fillna(False).values
     bno_v2 = _sma_buf_gate(px["BNO"], 200, 0.98)
     bno_v3 = (px["BNO"].pct_change(252) > 0).fillna(False).values
     bno_votes = bno_v1.astype(int) + bno_v2.astype(int) + bno_v3.astype(int)
     bno_st3 = (bno_votes >= 2)
-    sig_bno = bno_st3.astype(float)
-    st_bno = np.where(bno_st3, "ON", "OFF")
-
-    # 11. GDX Crisis Sniper (BNO ST3 OFF + VIX >= 32 Rollover)
     vix_max10 = px["VIX"].rolling(10).max().fillna(0.0).values
     vix_lt_s5 = (px["VIX"] < px["VIX"].rolling(5).mean()).fillna(False).values
     vix_roll = (vix_max10 >= 32.0) & vix_lt_s5
@@ -419,156 +615,333 @@ def load_and_eval_all_assets() -> dict:
         sig_gdx[i] = 1.0 if g_on else 0.0
     st_gdx = np.where(sig_gdx > 0, "SNIPER", "OFF")
 
-    # 12. SMH (LT1 200D+Buf)
+    # --- 11. SMH (LT1 200D+2% Buf, No FIX2) ---
     smh_200 = _sma_buf_gate(px["SMH"], 200, 0.98)
     sig_smh = smh_200.astype(float)
     st_smh = np.where(smh_200, "ON", "OFF")
 
-    # 13–15. XLE, SLV, BTC (200D+2% Buf)
+    # --- 12. BNO (C4-Roth Exact: 55H/20L Donchian Breakout Gated by > 200D SMA) ---
+    bno_abv200 = (px["BNO"] > px["BNO"].rolling(200).mean()).fillna(False).values
+    sig_bno = _donchian_long(px["BNO"], 55, 20, bno_abv200).astype(float)
+    st_bno = np.where(sig_bno > 0, "ON", "OFF")
+    bno_hi55 = float(px["BNO"].rolling(55).max().shift(1).iloc[-1])
+    bno_lo20 = float(px["BNO"].rolling(20).min().shift(1).iloc[-1])
+
+    # --- 13 & 14. XLE, SLV (200D+2% Buf) ---
     xle_200 = _sma_buf_gate(px["XLE"], 200, 0.98)
     slv_200 = _sma_buf_gate(px["SLV"], 200, 0.98)
-    btc_200 = np.where(days >= btc_valid_start, _sma_buf_gate(px["BTC"].fillna(0.0), 200, 0.98), False)
 
-    # 16. USDU (Dual MA 50>200 & Px>50 + ^FVX>75D x Weekly VT6 w/ 10% Deadband)
-    fvx_s75 = px["FVX"].rolling(75).mean().values
-    fvx_up = (px["FVX"].values > fvx_s75)
-    us_s50, us_s200 = px["USDU"].rolling(50).mean().values, px["USDU"].rolling(200).mean().values
-    us_dual = (us_s50 > us_s200) & (px["USDU"].values > us_s50)
-    us_vt6 = _weekly_vt(r_usdu, 6.0, 0.25)
-    sig_usdu = _apply_deadband(np.where(fvx_up & us_dual, 1.0, 0.0) * us_vt6, band=0.10)
-    st_usdu = np.where(sig_usdu <= 0.01, "OFF", np.where(sig_usdu < 0.99, "SCALED", "ON"))
+    # --- 15. BTC (C4-Roth Exact: Multi-Speed Donchian + RSI(2) Dip + 2x BITU Calm Latch) ---
+    btc_px_f = px["BTC"].fillna(0.0)
+    rv20_btc = (r_btc1.rolling(20).std() * np.sqrt(252) * 100.0).fillna(60.0).values
+    btc_abv50 = (btc_px_f > btc_px_f.rolling(50).mean()).fillna(False).values
+    btc_abv100 = (btc_px_f > btc_px_f.rolling(100).mean()).fillna(False).values
+    btc_d10 = _donchian_long(btc_px_f, 10, 5, btc_abv50)
+    btc_d20 = _donchian_long(btc_px_f, 20, 10, btc_abv100)
+    btc_d40 = _donchian_long(btc_px_f, 40, 20, btc_abv100)
+    btc_mspd = (btc_d10.astype(float) + btc_d20.astype(float) + btc_d40.astype(float)) / 3.0
+    btc_rsi_dip = _bull_rsi2_dip(btc_px_f, btc_abv100, rv20_btc, max_rv=60.0)
+    btc_calm, c_on = np.zeros(n, dtype=bool), False
+    for i in range(25, n):
+        if not c_on and rv20_btc[i] <= 45.0:
+            c_on = True
+        elif c_on and rv20_btc[i] > 55.0:
+            c_on = False
+        btc_calm[i] = c_on
+    btc_live = days >= btc_valid_start
+    sig_btc = np.where(btc_live, np.maximum(np.where((btc_mspd >= 0.99) & btc_calm, 2.0, btc_mspd), btc_rsi_dip.astype(float)), 0.0)
+    st_btc = np.where(
+        sig_btc >= 1.99, "2X_CALM",
+        np.where((sig_btc >= 0.99) & btc_rsi_dip & (btc_mspd < 0.99), "DIP_BUY",
+                 np.where(sig_btc >= 0.99, "ON",
+                          np.where(sig_btc > 0.01, "PARTIAL", "OFF"))),
+    )
+    # Exact standalone BTC return (supports 2x BITU when calm)
+    w_btc_h = pd.Series(sig_btc, index=days).shift(1).fillna(0.0).clip(0.0, 2.0)
+    a2_b, a1_b = np.maximum(w_btc_h - 1.0, 0.0), np.where(w_btc_h > 1.0, 2.0 - w_btc_h, w_btc_h)
+    ac_b = (1.0 - a2_b - a1_b).clip(lower=0.0)
+    c_btc = (pd.Series(a1_b, index=days).diff().abs().fillna(0.0) * 4.0 + pd.Series(a2_b, index=days).diff().abs().fillna(0.0) * 8.0) / 10000.0
+    r_btc_sys = (a2_b * r_btc2.fillna(0.0)) + (a1_b * r_btc1.fillna(0.0)) + (ac_b * rf_d) - c_btc
 
-    # --------------------------------------------------------------------------
-    # PACKAGE STANDALONE ASSET RECORDS (SIGNAL + FACTOR CHECKLIST + AUDIT)
-    # --------------------------------------------------------------------------
-    def _mk_asset(num, ticker, name, group, rule_tag, price_s, sma_win, sig_arr, state_arr, factors, valid_from=None):
-        w_h = pd.Series(sig_arr, index=days).astype(float).shift(1).fillna(0.0).clip(0.0, 1.0)
-        bh_r = price_s.pct_change(fill_method=None).fillna(0.0)
-        sys_r = (w_h * bh_r) + ((1.0 - w_h) * rf_d) - (w_h.diff().abs().fillna(0.0) * 5.0 / 10000.0)
+    # ==========================================================================
+    # PACKAGE ALL 16 ASSETS WITH EXACT % VS SMA, % TO FLIP & DAYS IN STATE
+    # ==========================================================================
+    def _p_lvl(s: pd.Series, win: int = 200, buf: float = 0.98):
+        s_clean = s.dropna()
+        c_v = float(s_clean.iloc[-1])
+        sm_v = float(s_clean.rolling(win).mean().iloc[-1])
+        return c_v, sm_v, sm_v * buf
+
+    def _flip_pct(cur_px: float, tgt_px: float, prefix: str = "") -> str:
+        if pd.isna(cur_px) or pd.isna(tgt_px) or cur_px <= 0:
+            return "—"
+        pct = (tgt_px / cur_px - 1.0) * 100.0
+        return f"{prefix}{pct:+.1f}%"
+
+    def _mk_asset(
+        num, ticker, name, group, rule_tag, price_s, sma_win, sig_arr, state_arr,
+        factors, flip_str, sys_ret_override=None, bh_ret_override=None, slip_bps=5.0, valid_from=None,
+    ):
+        w_h = pd.Series(sig_arr, index=days).astype(float).shift(1).fillna(0.0)
+        bh_r = bh_ret_override if bh_ret_override is not None else price_s.pct_change(fill_method=None).fillna(0.0)
+        if sys_ret_override is not None:
+            sys_r = sys_ret_override
+        else:
+            w_c = w_h.clip(0.0, 1.0)
+            sys_r = (w_c * bh_r) + ((1.0 - w_c) * rf_d) - (w_c.diff().abs().fillna(0.0) * slip_bps / 10000.0)
+
         st_h = pd.Series(state_arr, index=days).shift(1).fillna("OFF")
         live_sig = float(sig_arr[-1])
         live_st = str(state_arr[-1])
-        status_badge = "🟢 ON" if live_sig >= 0.99 else ("🟡 PARTIAL" if live_sig > 0.01 else "🔴 OFF")
+        if live_sig < -0.01:
+            badge, rank = "🟣 SHORT", 1
+        elif live_sig >= 1.50:
+            badge, rank = "🟢 ON (2x)", 0
+        elif live_sig >= 0.99:
+            badge, rank = "🟢 ON", 0
+        elif live_sig > 0.01:
+            badge, rank = "🟡 PARTIAL", 2
+        else:
+            badge, rank = "🔴 OFF", 3
+
         sma_s = price_s.rolling(sma_win).mean()
+        lp = float(price_s.dropna().iloc[-1])
+        lsma = float(sma_s.dropna().iloc[-1]) if not sma_s.dropna().empty else np.nan
+        vs_sma = ((lp / lsma - 1.0) * 100.0) if (pd.notna(lsma) and lsma > 0) else np.nan
+
         return {
             "num": num,
             "ticker": ticker,
             "name": name,
             "group": group,
             "rule_tag": rule_tag,
-            "status_badge": status_badge,
+            "status_badge": badge,
+            "sort_rank": rank,
             "live_sig": live_sig,
             "live_state": live_st,
-            "live_px": float(price_s.iloc[-1]),
-            "live_sma": float(sma_s.iloc[-1]) if pd.notna(sma_s.iloc[-1]) else np.nan,
+            "days_in_state": _days_in_state(state_arr),
+            "live_px": lp,
+            "live_sma": lsma,
+            "vs_sma_pct": vs_sma,
+            "flip_str": flip_str,
             "sma_label": f"{sma_win}D SMA",
-            "factors": factors,  # list of (bool_ok, str_label)
+            "factors": factors,
             "price": price_s,
             "sma": sma_s,
             "sys_ret": sys_r,
             "bh_ret": bh_r,
-            "exp": w_h,
+            "exp": w_h.abs().clip(upper=2.0),
             "state_held": st_h,
             "valid_from": valid_from or pd.Timestamp("2000-03-10"),
         }
 
-    def _p_lvl(s: pd.Series, win: int = 200, buf: float = 0.98):
-        c_v = float(s.iloc[-1])
-        sm_v = float(s.rolling(win).mean().iloc[-1])
-        return c_v, sm_v, sm_v * buf
+    q_c0, q_s200, q_ex = _p_lvl(px["QQQ"])
+    g_c0, g_s210_v, _ = _p_lvl(px["GLD"], 210, 1.0)
+    z_c0, z_s210_v, _ = _p_lvl(px["ZROZ"], 210, 1.0)
+    a_c0, a_s200, a_ex = _p_lvl(px["ANGL"])
+    b_c0, b_s200, b_ex = _p_lvl(px["BIZD"])
+    iw_c0, iw_s200, iw_ex = _p_lvl(px["IWM"])
+    x_c0, x_s200, x_ex = _p_lvl(px["XME"])
+    pb_c0, pb_s200, pb_ex = _p_lvl(px["PDBC"])
+    hg_c0, hg_s200, hg_ex = _p_lvl(px["HG"])
+    sm_c0, sm_s200, sm_ex = _p_lvl(px["SMH"])
+    bn_c0, bn_s200, bn_ex = _p_lvl(px["BNO"])
+    xl_c0, xl_s200, xl_ex = _p_lvl(px["XLE"])
+    sl_c0, sl_s200, sl_ex = _p_lvl(px["SLV"])
+    bt_c0, bt_s100, _ = _p_lvl(px["BTC"], 100, 1.0)
+    bt_s50 = float(px["BTC"].dropna().rolling(50).mean().iloc[-1])
+    bt_hi10 = float(px["BTC"].dropna().rolling(10).max().shift(1).iloc[-1])
+    bt_lo5 = float(px["BTC"].dropna().rolling(5).min().shift(1).iloc[-1])
+    bt_lo10 = float(px["BTC"].dropna().rolling(10).min().shift(1).iloc[-1])
+    bt_lo20 = float(px["BTC"].dropna().rolling(20).min().shift(1).iloc[-1])
+    us_c0 = float(px["USDU"].iloc[-1])
 
-    q_c, q_s, q_x = _p_lvl(px["QQQ"])
-    g_c, g_s, g_x = _p_lvl(px["GLD"])
-    z_c, z_s, _ = _p_lvl(px["ZROZ"], 210, 1.0)
-    a_c, a_s, a_x = _p_lvl(px["ANGL"])
-    b_c, b_s, b_x = _p_lvl(px["BIZD"])
-    iw_c, iw_s, iw_x = _p_lvl(px["IWM"])
-    x_c, x_s, x_x = _p_lvl(px["XME"])
-    pb_c, pb_s, pb_x = _p_lvl(px["PDBC"])
-    hg_c, hg_s, hg_x = _p_lvl(px["HG"])
-    sm_c, sm_s, sm_x = _p_lvl(px["SMH"])
-    bn_c, bn_s, bn_x = _p_lvl(px["BNO"])
-    xl_c, xl_s, xl_x = _p_lvl(px["XLE"])
-    sl_c, sl_s, sl_x = _p_lvl(px["SLV"])
-    bt_c, bt_s, bt_x = _p_lvl(px["BTC"].dropna())
     hy_r_now = float(hyg_ief.iloc[-1])
     hy_s50_now = float(hyg_ief.rolling(50).mean().iloc[-1])
     cu_oil_now = float(cu_oil.iloc[-1])
     cu_oil_s100 = float(cu_oil.rolling(100).mean().iloc[-1])
 
+    # Compute exact Flip Strings for each asset
+    q_flip = _flip_pct(q_c0, q_ex if q_bull[-1] else q_s200, "200D ")
+    g_flip = _flip_pct(g_c0, g_s210_v, f"M-End({int(rem_today[-1])}d) ")
+    z_flip = _flip_pct(z_c0, z_s210_v, f"L5({int(rem_next[-1])}d) ")
+    bno_flip = _flip_pct(bn_c0, bno_lo20, "20L ") if sig_bno[-1] > 0 else _flip_pct(bn_c0, max(bno_hi55, bn_s200), "55H ")
+    if sig_btc[-1] > 0.01:
+        active_lo = bt_lo5 if btc_d10[-1] else (bt_lo10 if btc_d20[-1] else bt_lo20)
+        btc_flip = _flip_pct(bt_c0, active_lo, "Stop ")
+    else:
+        btc_flip = _flip_pct(bt_c0, max(bt_hi10, bt_s50), "10H ")
+    gdx_flip = f"{378 - g_days}d left" if sig_gdx[-1] > 0 else ("VIX≥32" if not bno_st3[-1] else "BNO OFF")
+    usdu_flip = _flip_pct(us_c0, us_s50[-1], "50D ")
+
     assets = [
-        _mk_asset(1, "QQQ", "Nasdaq-100", "Equities & Credit", "200D+2% Buf × v4.2 Dial", px["QQQ"], 200, sig_qqq, st_qqq, [
-            (q_200[-1], f"200D+2% Buf: `${q_c:.2f}` (Enter `>${q_s:.2f}` | Exit `<${q_x:.2f}`)"),
-            (v42_pct[-1] < 50.0, f"v4.2 Structural Dial: `{dial_mult[-1]*100:.0f}%` size (Score `{v42_pct[-1]:.1f}%`, `<50%` = full)"),
-        ]),
-        _mk_asset(2, "GLD", "Gold Bullion (GLD / GLDM)", "Metals & Energy", "200D+2% Buf", px["GLD"], 200, sig_gld, st_gld, [
-            (g_200[-1], f"200D+2% Buf: `${g_c:.2f}` (Enter `>${g_s:.2f}` | Exit `<${g_x:.2f}`)"),
-        ]),
-        _mk_asset(3, "ZROZ", "Long Zero-Coupon Treasuries", "Equities & Credit", "210D SMA", px["ZROZ"], 210, sig_zroz, st_zroz, [
-            (z_210[-1], f"210D SMA: `${z_c:.2f}` vs `${z_s:.2f}`"),
-        ]),
-        _mk_asset(4, "ANGL", "Fallen Angel High-Yield Bonds", "Equities & Credit", "200D + FIX1 + FastExit + OB12", px["ANGL"], 200, sig_angl, st_angl, [
-            (a_200[-1], f"200D+2% Buf: `${a_c:.2f}` (Enter `>${a_s:.2f}` | Exit `<${a_x:.2f}`)"),
-            (a_lat[-1], f"FIX1 Latch (HYG/IEF 63d DD ≤ -8% [{cr_dd20_min[-1]*100:.1f}%] + 5D Heal {_chk(cr_h5[-1])})"),
-            (not a_fast[-1], f"FastExit Clear (5d Credit `{cr_shock_5d[-1]*100:+.1f}%` > -2.5% & VIX `{vix_arr[-1]:.1f}` < 25 / >20D)"),
-            (not a_ob[-1], f"OB12 Vol-Cutter Clear (`RV20 {a_rv20[-1]:.1f}%` vs `12%` | `RSI2 {a_r2[-1]:.0f}` | `RSI14 {a_r14[-1]:.0f}` | `IBS {a_ibs[-1]:.2f}`)"),
-        ]),
-        _mk_asset(5, "BIZD", "Public BDCs (Private Credit)", "Equities & Credit", "HYG/IEF>50D + Self200D + FIX2 + Fast + OB22", px["BIZD"], 200, sig_bizd, st_bizd, [
-            (b_rat_ok[-1], f"HYG/IEF > 50D SMA (`{hy_r_now:.3f}` vs `{hy_s50_now:.3f}`)"),
-            (b_200[-1], f"Self 200D+2% Buf (Patched): `${b_c:.2f}` (Enter `>${b_s:.2f}` | Exit `<${b_x:.2f}`)"),
-            (b_lat[-1], f"FIX2 Latch (HYG/IEF 63d DD ≤ -5% [{cr_dd20_min[-1]*100:.1f}%] + 10D Heal {_chk(cr_h10[-1])})"),
-            (not b_fast[-1], f"FastExit Clear (5d Credit `{cr_shock_5d[-1]*100:+.1f}%` & VIX `{vix_arr[-1]:.1f}`)"),
-            (not b_ob[-1], f"OB22 Vol-Cutter Clear (`RV20 {b_rv20[-1]:.1f}%` vs `22%` | `RSI2 {b_r2[-1]:.0f}` | `RSI14 {b_r14[-1]:.0f}`)"),
-        ]),
-        _mk_asset(6, "IJR", "U.S. Small Caps (IWM-Gated)", "Equities & Credit", "IWM 200D + FIX2 + OB28", px["IJR"], 200, sig_ijr, st_ijr, [
-            (i_200[-1], f"IWM 200D+2% Buf: `${iw_c:.2f}` (Enter `>${iw_s:.2f}` | Exit `<${iw_x:.2f}`)"),
-            (i_lat[-1], f"FIX2 Latch (HYG/IEF 63d DD ≤ -5% + 10D Heal {_chk(cr_h10[-1])})"),
-            (not i_ob[-1], f"OB28 Vol-Cutter Clear (`RV20 {i_rv20[-1]:.1f}%` vs `28%` | `RSI2 {i_r2[-1]:.0f}` | `RSI14 {i_r14[-1]:.0f}`)"),
-        ]),
-        _mk_asset(7, "PDBC", "Broad Commodities (PDBC / DBC)", "Metals & Energy", "REFL 50% (XME-Gated)", px["PDBC"], 200, sig_pdbc, st_pdbc, [
-            (sig_xme[-1] > 0, f"Primary Gate — XME Signal ON (`{st_xme[-1]}`)"),
-            (pdbc_own_200[-1], f"Reference — Own 200D+2% Buf: `${pb_c:.2f}` (Enter `>${pb_s:.2f}` | Exit `<${pb_x:.2f}`)"),
-        ]),
-        _mk_asset(8, "XME", "Metals & Mining", "Metals & Energy", "200D + FIX2 + OB38", px["XME"], 200, sig_xme, st_xme, [
-            (x_200[-1], f"200D+2% Buf: `${x_c:.2f}` (Enter `>${x_s:.2f}` | Exit `<${x_x:.2f}`)"),
-            (x_lat[-1], f"FIX2 Latch (HYG/IEF 63d DD ≤ -5% + 10D Heal {_chk(cr_h10[-1])})"),
-            (not x_ob[-1], f"OB38 Vol-Cutter Clear (`RV20 {x_rv20[-1]:.1f}%` vs `38%` | `RSI2 {x_r2[-1]:.0f}` | `RSI14 {x_r14[-1]:.0f}`)"),
-        ]),
-        _mk_asset(9, "COPX", "Copper Miners (HG=F Gated)", "Metals & Energy", "HG 200D + FIX2 × Cu/Oil 100D", px["COPX"], 200, sig_copx, st_copx, [
-            (hg_200[-1], f"HG=F Copper 200D+2% Buf: `${hg_c:.2f}` (Enter `>${hg_s:.2f}` | Exit `<${hg_x:.2f}`)"),
-            (hg_lat[-1], f"FIX2 Latch on Copper (HYG/IEF 63d DD ≤ -5% + 10D Heal {_chk(cr_h10[-1])})"),
-            (cu_oil_ok[-1], f"Cu/Oil > 100D Margin Gate (`{cu_oil_now:.4f}` vs `{cu_oil_s100:.4f}` — Fail = 50% size)"),
-        ]),
-        _mk_asset(10, "GDX", "Gold Miners Crisis Sniper", "Metals & Energy", "BNO ST3 OFF + VIX ≥ 32 Rollover", px["GDX"], 200, sig_gdx, st_gdx, [
-            (not bno_st3[-1], f"BNO ST3 Oil Filter OFF (`{int(bno_votes[-1])}/3` oil votes — `<2` required to arm)"),
-            (vix_max10[-1] >= 32.0, f"VIX 10d Peak ≥ 32 (`{vix_max10[-1]:.1f}` | Spot `{vix_arr[-1]:.1f}`)"),
-            (vix_lt_s5[-1], f"VIX Rollover Below 5D SMA (`{vix_arr[-1]:.1f}` < `{float(px['VIX'].rolling(5).mean().iloc[-1]):.1f}`)"),
-            (sig_gdx[-1] > 0, f"Sniper Position Active (Hold: `{g_days}/378d` | BNO Streak: `{b_strk}/5d`)"),
-        ]),
-        _mk_asset(11, "SMH", "Semiconductors (SMH / SOXX)", "Equities & Credit", "LT1 200D+2% Buf (No FIX2)", px["SMH"], 200, sig_smh, st_smh, [
-            (smh_200[-1], f"LT1 200D+2% Buf: `${sm_c:.2f}` (Enter `>${sm_s:.2f}` | Exit `<${sm_x:.2f}`)"),
-        ]),
-        _mk_asset(12, "BNO", "Brent Crude Oil (ST3 Filter)", "Metals & Energy", "ST3 2-of-3 (63d / 200D / 252d)", px["BNO"], 200, sig_bno, st_bno, [
-            (bno_v1[-1], f"Vote 1 — 63d Return > 0% (`{float(px['BNO'].pct_change(63).iloc[-1]*100):+.1f}%`)"),
-            (bno_v2[-1], f"Vote 2 — 200D+2% Buf: `${bn_c:.2f}` (Enter `>${bn_s:.2f}` | Exit `<${bn_x:.2f}`)"),
-            (bno_v3[-1], f"Vote 3 — 252d Return > 0% (`{float(px['BNO'].pct_change(252).iloc[-1]*100):+.1f}%`)"),
-            (bno_st3[-1], f"Composite ≥ 2/3 Votes (`{int(bno_votes[-1])}/3` — Blocks GDX Sniper when ON)"),
-        ]),
-        _mk_asset(13, "XLE", "Energy Equities", "Hard Assets & FX", "200D+2% Buf", px["XLE"], 200, xle_200.astype(float), np.where(xle_200, "ON", "OFF"), [
-            (xle_200[-1], f"200D+2% Buf: `${xl_c:.2f}` (Enter `>${xl_s:.2f}` | Exit `<${xl_x:.2f}`)"),
-        ]),
-        _mk_asset(14, "SLV", "Silver", "Hard Assets & FX", "200D+2% Buf", px["SLV"], 200, slv_200.astype(float), np.where(slv_200, "ON", "OFF"), [
-            (slv_200[-1], f"200D+2% Buf: `${sl_c:.2f}` (Enter `>${sl_s:.2f}` | Exit `<${sl_x:.2f}`)"),
-        ]),
-        _mk_asset(15, "BTC", "Bitcoin (BTC-USD / IBIT)", "Hard Assets & FX", "200D+2% Buf (2015+)", px["BTC"], 200, btc_200.astype(float), np.where(btc_200, "ON", "OFF"), [
-            (btc_200[-1], f"200D+2% Buf: `${bt_c:,.0f}` (Enter `>${bt_s:,.0f}` | Exit `<${bt_x:,.0f}`)"),
-        ], valid_from=btc_valid_start),
-        _mk_asset(16, "USDU", "U.S. Dollar Bullish", "Hard Assets & FX", "Dual MA + ^FVX>75D × Wkly VT6", px["USDU"], 200, sig_usdu, st_usdu, [
-            (us_s50[-1] > us_s200[-1], f"50D SMA > 200D SMA (`${us_s50[-1]:.2f}` vs `${us_s200[-1]:.2f}`)"),
-            (px["USDU"].iloc[-1] > us_s50[-1], f"Price > 50D SMA (`${float(px['USDU'].iloc[-1]):.2f}` vs `${us_s50[-1]:.2f}`)"),
-            (fvx_up[-1], f"5Y Yield (`^FVX`) > 75D SMA (`{float(px['FVX'].iloc[-1]):.2f}%` vs `{fvx_s75[-1]:.2f}%`)"),
-            (sig_usdu[-1] > 0.01, f"Weekly VT6 Exposure (10% Deadband): `{sig_usdu[-1]*100:.0f}%` (Raw VT6: `{us_vt6[-1]*100:.0f}%`)"),
-        ]),
+        _mk_asset(
+            1, "QQQ", "Nasdaq-100 (Prod v2.5 CleanStack)", "Equities & Credit",
+            "200D+2% + v2.2 + RV10/20 + [T2] + Stretch + QID + BotVIX",
+            px["QQQ"], 200, sig_qqq, st_qqq, [
+                (q_bull[-1], f"200D+2% Buf: `${q_c0:.2f}` (Enter `>${q_s200:.2f}` | Exit `<${q_ex:.2f}`)"),
+                (max(q_v10[-1], q_v20[-1]) <= 0.25, f"Calm Vol (`≤25%` for 2x QLD): `RV10 {q_v10[-1]*100:.1f}%` | `RV20 {q_v20[-1]*100:.1f}%`"),
+                (not v22_cash[-1], f"v2.2 Breadth Clear (`QQQ < 50D` `${q_sma50[-1]:.2f}` & `IWM/SPY 63d {br63[-1]*100:+.1f}%` < -5%)"),
+                (not t2_active[-1], f"[T2-Credit] Clear (`ZROZ Anc {z_anc_eod[-1]*100:.0f}%` | `USDU {'ON' if usdu_on[-1] else 'OFF'}` | `HYG/IEF {hyg_ief_vs20_pct:+.2f}%`)"),
+                (not str_fired[-1], f"Stretch Trim (`>1.20/≤1.16 → 40% Cap`): `Px/200D = {q_ratio_200[-1]:.3f}x`"),
+                (q_short_eod[-1], f"State -1 `50% QID` Short (`{int(q_sh_hd[-1])}/10d`): `RSI2 {q_rsi2[-1]:.0f}` | `IBS {q_ibs[-1]:.2f}` | `Q/S 5d {q_spy5[-1]*100:+.1f}%` | Post-OpEx {_chk(post_opex.iloc[-1])}"),
+                (q_bot_eod[-1], f"Bot_VIX_T1 Climax Bounce (`{int(q_bot_rem[-1])}d` rem): `VIX/3M {float(vix_rat.iloc[-1]):.2f}` | `VRP {float(vrp.iloc[-1]):+.1f}`"),
+            ],
+            flip_str=q_flip, sys_ret_override=r_qqq_sys, bh_ret_override=r_qqq,
+        ),
+        _mk_asset(
+            2, "GLD", "Gold Bullion (Prod v2.5 Monthly)", "Metals & Energy",
+            "Monthly 2-of-3 × 15%/RV20 + [T3] 1.5× Brake",
+            px["GLD"], 210, sig_gld, st_gld, [
+                (rem_today[-1] == 1, f"Month-End Eval Day (`{int(rem_today[-1])}` NYSE trading day(s) left)"),
+                (g_votes_now >= 2, f"Binary 2-of-3 Votes (`{g_votes_now}/3`): `6M {g_r126[-1]*100:+.1f}%` | `>210D` {_chk(g_c0 > g_s210_v)} | `12M {g_r252[-1]*100:+.1f}%`"),
+                (sig_gld[-1] > 0.01, f"Locked Vol_Mult: `{locked_g_vm:.2f}x` (Active Exp `{sig_gld[-1]*100:.0f}%` | Spot `RV20 {g_rv20[-1]:.1f}%` → Preview `{g_vm_preview:.2f}x`)"),
+                (not g_t3_eod[-1], f"[T3] Mid-Month 1.5× Vol Brake Clear (`Spot {g_rv20[-1]:.1f}%` vs `1.5× Locked {1.5*lg_rv:.1f}%`)"),
+            ],
+            flip_str=g_flip, bh_ret_override=r_gld, slip_bps=3.0,
+        ),
+        _mk_asset(
+            3, "ZROZ", "Long Zero-Coupon Treasuries (Prod v2.5)", "Equities & Credit",
+            "Monthly 210D × 15%/RV20 + [T3] + Last-5d + Z_IBS",
+            px["ZROZ"], 210, sig_zroz, st_zroz, [
+                (z_anc_eod[-1] > 0.01, f"Monthly 210D Anchor: `${z_c0:.2f}` vs `${z_s210_v:.2f}` × `{locked_z_vm:.2f}x` (Active `{z_anc_eod[-1]*100:.0f}%` | `[T3]` {_chk(z_t3_eod[-1])})"),
+                (z_last5_eod[-1], f"Last-5 NYSE Days Flow (`Next rem: {int(rem_next[-1])}d`)"),
+                (z_rv20[-1] >= 18.0, f"Z_IBS Vol Gate Armed (`RV20 {z_rv20[-1]:.1f}%` ≥ 18.0%)"),
+                (not z_step_eod[-1], f"OB Step-Out Clear (`IBS {z_ibs[-1]:.2f}` ≥ 0.85 & `RSI2 {z_rsi2[-1]:.0f}` ≥ 90 | Exit `<3D` `${z_s3[-1]:.2f}`)"),
+                (z_dip_eod[-1], f"OS Dip-Buy Active (`IBS {z_ibs[-1]:.2f}` ≤ 0.15 & `RSI2 {z_rsi2[-1]:.0f}` ≤ 10 | Exit `IBS > 0.75`)"),
+            ],
+            flip_str=z_flip, bh_ret_override=r_zroz, slip_bps=10.0,
+        ),
+        _mk_asset(
+            4, "ANGL", "Fallen Angel High-Yield Bonds", "Equities & Credit",
+            "200D+2% + FIX1 + FastExit + OB12",
+            px["ANGL"], 200, sig_angl, st_angl, [
+                (a_200[-1], f"200D+2% Buf: `${a_c0:.2f}` (Enter `>${a_s200:.2f}` | Exit `<${a_ex:.2f}`)"),
+                (a_lat[-1], f"FIX1 Latch (`HYG/IEF 63d DD {cr_dd20_min[-1]*100:.1f}%` ≤ -8% + 5D Heal {_chk(cr_h5[-1])})"),
+                (not a_fast[-1], f"FastExit Clear (`5d Credit {cr_shock_5d[-1]*100:+.1f}%` & `VIX {vix_arr[-1]:.1f}`)"),
+                (not a_ob[-1], f"OB12 Vol-Cutter Clear (`RV20 {a_rv20[-1]:.1f}%` vs `12%` | `RSI2 {a_r2[-1]:.0f}` | `RSI14 {a_r14[-1]:.0f}` | `IBS {a_ibs[-1]:.2f}`)"),
+            ],
+            flip_str=_flip_pct(a_c0, a_ex if a_200[-1] else a_s200), bh_ret_override=r_angl,
+        ),
+        _mk_asset(
+            5, "BIZD", "Public BDCs (Private Credit)", "Equities & Credit",
+            "HYG/IEF>50D + Self 200D+2% + FIX2 + Fast + OB22",
+            px["BIZD"], 200, sig_bizd, st_bizd, [
+                (b_rat_ok[-1], f"HYG/IEF > 50D SMA (`{hy_r_now:.3f}` vs `{hy_s50_now:.3f}`)"),
+                (b_200[-1], f"Self 200D+2% Buf: `${b_c0:.2f}` (Enter `>${b_s200:.2f}` | Exit `<${b_ex:.2f}`)"),
+                (b_lat[-1], f"FIX2 Latch (`HYG/IEF 63d DD {cr_dd20_min[-1]*100:.1f}%` ≤ -5% + 10D Heal {_chk(cr_h10[-1])})"),
+                (not b_fast[-1], f"FastExit Clear (`5d Credit {cr_shock_5d[-1]*100:+.1f}%` & `VIX {vix_arr[-1]:.1f}`)"),
+                (not b_ob[-1], f"OB22 Vol-Cutter Clear (`RV20 {b_rv20[-1]:.1f}%` vs `22%` | `RSI2 {b_r2[-1]:.0f}` | `RSI14 {b_r14[-1]:.0f}`)"),
+            ],
+            flip_str=_flip_pct(b_c0, b_ex if b_200[-1] else b_s200), bh_ret_override=r_bizd,
+        ),
+        _mk_asset(
+            6, "IJR", "U.S. Small Caps (IWM-Gated)", "Equities & Credit",
+            "IWM 200D+2% + FIX2 + OB28",
+            px["IJR"], 200, sig_ijr, st_ijr, [
+                (i_200[-1], f"IWM 200D+2% Buf: `${iw_c0:.2f}` (Enter `>${iw_s200:.2f}` | Exit `<${iw_ex:.2f}`)"),
+                (i_lat[-1], f"FIX2 Latch (`HYG/IEF 63d DD {cr_dd20_min[-1]*100:.1f}%` ≤ -5% + 10D Heal {_chk(cr_h10[-1])})"),
+                (not i_ob[-1], f"OB28 Vol-Cutter Clear (`RV20 {i_rv20[-1]:.1f}%` vs `28%` | `RSI2 {i_r2[-1]:.0f}` | `RSI14 {i_r14[-1]:.0f}`)"),
+            ],
+            flip_str=_flip_pct(iw_c0, iw_ex if i_200[-1] else iw_s200, "IWM "), bh_ret_override=r_ijr,
+        ),
+        _mk_asset(
+            7, "PDBC", "Broad Commodities (REFL 50%)", "Metals & Energy",
+            "REFL 50% (XME-Gated, No-K1)",
+            px["PDBC"], 200, sig_xme, st_xme, [
+                (sig_xme[-1] > 0, f"Primary Gate — XME Signal ON (`{st_xme[-1]}` | XME `${x_c0:.2f}` vs `${x_s200:.2f}`)"),
+                (pdbc_own_200[-1], f"Reference — Own 200D+2% Buf: `${pb_c0:.2f}` (Enter `>${pb_s200:.2f}` | Exit `<${pb_ex:.2f}`)"),
+            ],
+            flip_str=_flip_pct(x_c0, x_ex if x_200[-1] else x_s200, "XME "), bh_ret_override=r_pdbc,
+        ),
+        _mk_asset(
+            8, "XME", "Metals & Mining (REFL 25%)", "Metals & Energy",
+            "200D+2% + FIX2 + OB38",
+            px["XME"], 200, sig_xme, st_xme, [
+                (x_200[-1], f"200D+2% Buf: `${x_c0:.2f}` (Enter `>${x_s200:.2f}` | Exit `<${x_ex:.2f}`)"),
+                (x_lat[-1], f"FIX2 Latch (`HYG/IEF 63d DD {cr_dd20_min[-1]*100:.1f}%` ≤ -5% + 10D Heal {_chk(cr_h10[-1])})"),
+                (not x_ob[-1], f"OB38 Vol-Cutter Clear (`RV20 {x_rv20[-1]:.1f}%` vs `38%` | `RSI2 {x_r2[-1]:.0f}` | `RSI14 {x_r14[-1]:.0f}`)"),
+            ],
+            flip_str=_flip_pct(x_c0, x_ex if x_200[-1] else x_s200), bh_ret_override=r_xme, slip_bps=6.0,
+        ),
+        _mk_asset(
+            9, "COPX", "Copper Miners (REFL 25%, HG=F Gated)", "Metals & Energy",
+            "HG=F 200D+2% + FIX2 × Cu/Oil > 100D",
+            px["COPX"], 200, sig_copx, st_copx, [
+                (hg_200[-1], f"HG=F Copper 200D+2% Buf: `${hg_c0:.2f}` (Enter `>${hg_s200:.2f}` | Exit `<${hg_ex:.2f}`)"),
+                (hg_lat[-1], f"FIX2 Latch on HG=F (`HYG/IEF 63d DD {cr_dd20_min[-1]*100:.1f}%` ≤ -5% + 10D Heal {_chk(cr_h10[-1])})"),
+                (cu_oil_ok[-1], f"Cu/Oil > 100D Margin Gate (`{cu_oil_now:.4f}` vs `{cu_oil_s100:.4f}` — Fail = 50% size)"),
+            ],
+            flip_str=_flip_pct(hg_c0, hg_ex if hg_200[-1] else hg_s200, "HG "), bh_ret_override=r_copx, slip_bps=6.0,
+        ),
+        _mk_asset(
+            10, "GDX", "Gold Miners Crisis Sniper (C4-Roth)", "Metals & Energy",
+            "BNO ST3 OFF + VIX ≥ 32 Rollover",
+            px["GDX"], 200, sig_gdx, st_gdx, [
+                (not bno_st3[-1], f"BNO ST3 Oil Filter OFF (`{int(bno_votes[-1])}/3` votes: 63d {_chk(bno_v1[-1])} | 200D {_chk(bno_v2[-1])} | 252d {_chk(bno_v3[-1])})"),
+                (vix_max10[-1] >= 32.0, f"VIX 10d Peak ≥ 32 (`{vix_max10[-1]:.1f}` | Spot `{vix_arr[-1]:.1f}`)"),
+                (vix_lt_s5[-1], f"VIX Rollover Below 5D SMA (`{vix_arr[-1]:.1f}` < `{float(px['VIX'].rolling(5).mean().iloc[-1]):.1f}`)"),
+                (sig_gdx[-1] > 0, f"Sniper Position Active (`{g_days}/378d` | BNO Streak `{b_strk}/5d`)"),
+            ],
+            flip_str=gdx_flip, bh_ret_override=r_gdx, slip_bps=4.0,
+        ),
+        _mk_asset(
+            11, "SMH", "Semiconductors (LT1)", "Equities & Credit",
+            "LT1 200D+2% Buf (Strictly No FIX2)",
+            px["SMH"], 200, sig_smh, st_smh, [
+                (smh_200[-1], f"LT1 200D+2% Buf: `${sm_c0:.2f}` (Enter `>${sm_s200:.2f}` | Exit `<${sm_ex:.2f}`)"),
+            ],
+            flip_str=_flip_pct(sm_c0, sm_ex if smh_200[-1] else sm_s200), bh_ret_override=r_smh,
+        ),
+        _mk_asset(
+            12, "BNO", "Brent Crude Oil (C4-Roth Donchian)", "Metals & Energy",
+            "55H / 20L Donchian Breakout (> 200D SMA)",
+            px["BNO"], 200, sig_bno, st_bno, [
+                (bno_abv200[-1], f"Trend Gate — BNO > 200D SMA: `${bn_c0:.2f}` vs `${bn_s200:.2f}`"),
+                (sig_bno[-1] > 0, f"Donchian Channel: `55D High ${bno_hi55:.2f}` (Entry) | `20D Low ${bno_lo20:.2f}` (Exit)"),
+                (bno_st3[-1], f"Reference — ST3 2-of-3 Filter (`{int(bno_votes[-1])}/3` votes — Blocks GDX when ON)"),
+            ],
+            flip_str=bno_flip, bh_ret_override=r_bno, slip_bps=6.0,
+        ),
+        _mk_asset(
+            13, "XLE", "Energy Equities", "Hard Assets & FX",
+            "200D+2% Buf (Trend-Gated Hard Asset)",
+            px["XLE"], 200, xle_200.astype(float), np.where(xle_200, "ON", "OFF"), [
+                (xle_200[-1], f"200D+2% Buf: `${xl_c0:.2f}` (Enter `>${xl_s200:.2f}` | Exit `<${xl_ex:.2f}`)"),
+            ],
+            flip_str=_flip_pct(xl_c0, xl_ex if xle_200[-1] else xl_s200), bh_ret_override=r_xle,
+        ),
+        _mk_asset(
+            14, "SLV", "Silver", "Hard Assets & FX",
+            "200D+2% Buf (Trend-Gated Hard Asset)",
+            px["SLV"], 200, slv_200.astype(float), np.where(slv_200, "ON", "OFF"), [
+                (slv_200[-1], f"200D+2% Buf: `${sl_c0:.2f}` (Enter `>${sl_s200:.2f}` | Exit `<${sl_ex:.2f}`)"),
+            ],
+            flip_str=_flip_pct(sl_c0, sl_ex if slv_200[-1] else sl_s200), bh_ret_override=r_slv,
+        ),
+        _mk_asset(
+            15, "BTC", "Bitcoin (C4-Roth Multi-Speed + 2x BITU)", "Hard Assets & FX",
+            "10/20/40 Donchian + RSI(2) Dip + 2x Calm Latch",
+            px["BTC"], 100, sig_btc, st_btc, [
+                (btc_d10[-1], f"Fast 10H/5L (>50D `${bt_s50:,.0f}`): `10H ${bt_hi10:,.0f}` | `5L ${bt_lo5:,.0f}`"),
+                (btc_d20[-1], f"Med 20H/10L (>100D `${bt_s100:,.0f}`): `10L ${bt_lo10:,.0f}`"),
+                (btc_d40[-1], f"Slow 40H/20L (>100D `${bt_s100:,.0f}`): `20L ${bt_lo20:,.0f}` (Multi-Spd `{btc_mspd[-1]*100:.0f}%`)"),
+                (btc_calm[-1], f"Calm 2x BITU Latch (`≤45%` arm / `>55%` disarm): Spot `RV20 {rv20_btc[-1]:.1f}%`"),
+                (btc_rsi_dip[-1], f"Bull RSI(2) ≤ 15 Dip Override (`>100D` & `RV20 < 60%`)"),
+            ],
+            flip_str=btc_flip, sys_ret_override=r_btc_sys, bh_ret_override=r_btc1.fillna(0.0), valid_from=btc_valid_start,
+        ),
+        _mk_asset(
+            16, "USDU", "U.S. Dollar Bullish (C4-Roth)", "Hard Assets & FX",
+            "Dual MA (50>200 & Px>50) + ^FVX>75D × VT6",
+            px["USDU"], 200, sig_usdu, st_usdu, [
+                (us_s50[-1] > us_s200[-1], f"50D SMA > 200D SMA (`${us_s50[-1]:.2f}` vs `${us_s200[-1]:.2f}`)"),
+                (us_c0 > us_s50[-1], f"Price > 50D SMA (`${us_c0:.2f}` vs `${us_s50[-1]:.2f}`)"),
+                (fvx_up[-1], f"5Y Yield (`^FVX`) > 75D SMA (`{float(px['FVX'].iloc[-1]):.2f}%` vs `{fvx_s75[-1]:.2f}%`)"),
+                (usdu_on[-1], f"Weekly VT6 Exposure (10% Deadband): `{sig_usdu[-1]*100:.0f}%` (Raw VT6 `{us_vt6[-1]*100:.0f}%`)"),
+            ],
+            flip_str=usdu_flip, bh_ret_override=r_usdu, slip_bps=4.0,
+        ),
     ]
 
     return {
@@ -576,7 +949,6 @@ def load_and_eval_all_assets() -> dict:
         "next_session": (days[-1] + _NYSE_BDAY).strftime("%Y-%m-%d"),
         "days": days,
         "rf_d": rf_d,
-        "fred_ok": fred_ok,
         "assets": assets,
     }
 
@@ -585,15 +957,27 @@ def load_and_eval_all_assets() -> dict:
 # 3. ALTAIR STANDALONE SIGNAL CHART BUILDER
 # ==============================================================================
 _SIG_STYLES = {
-    "ON":     ("Enter Trend (ON)",     "#22C55E", "triangle-up"),
-    "LATCH":  ("Enter FIX Latch",      "#A855F7", "diamond"),
-    "SNIPER": ("Enter Crisis Sniper",  "#A855F7", "diamond"),
-    "DIAL":   ("v4.2 Dial Scale",      "#38BDF8", "triangle-down"),
-    "HALF":   ("Cu/Oil 50% Cap",       "#38BDF8", "triangle-down"),
-    "SCALED": ("VT6 Vol Scaled",       "#38BDF8", "diamond"),
-    "OB":     ("OB Vol-Cutter Exit",   "#F59E0B", "triangle-down"),
-    "FAST":   ("FastExit (Shock/VIX)", "#FB7185", "square"),
-    "OFF":    ("Exit to Cash",         "#EF4444", "circle"),
+    "2X_QLD":     ("Enter 2x QLD",           "#22C55E", "triangle-up"),
+    "2X_STRETCH": ("Stretch Trim (40% Cap)", "#14B8A6", "square"),
+    "2X_CALM":    ("Enter 2x Calm BITU",     "#22C55E", "triangle-up"),
+    "ON":         ("Enter Trend (ON)",       "#22C55E", "triangle-up"),
+    "1X_VOL":     ("1x QQQ (RV10/20 > 25%)", "#38BDF8", "triangle-up"),
+    "1X_T2":      ("1x QQQ ([T2-Credit])",   "#6366F1", "diamond"),
+    "BOT_VIX":    ("Bot_VIX_T1 (1x 21d)",    "#A855F7", "diamond"),
+    "LAST5":      ("Last-5d Flow (100%)",    "#38BDF8", "diamond"),
+    "DIP_BUY":    ("OS Dip-Buy (100%)",      "#A855F7", "triangle-up"),
+    "LATCH":      ("Enter FIX Latch",        "#A855F7", "diamond"),
+    "SNIPER":     ("Enter Crisis Sniper",    "#A855F7", "diamond"),
+    "HALF":       ("Cu/Oil 50% Cap",         "#38BDF8", "triangle-down"),
+    "PARTIAL":    ("Partial Multi-Speed",    "#38BDF8", "diamond"),
+    "SCALED":     ("Vol-Targeted Size",      "#38BDF8", "diamond"),
+    "T3_TRIM":    ("[T3] 1.5× Vol Brake",    "#F59E0B", "triangle-down"),
+    "OB":         ("OB Vol-Cutter Exit",     "#F59E0B", "triangle-down"),
+    "OB_OUT":     ("OB Step-Out (0%)",       "#F59E0B", "triangle-down"),
+    "FAST":       ("FastExit (Shock/VIX)",   "#FB7185", "square"),
+    "V22_CASH":   ("v2.2 Breadth Cash",      "#F59E0B", "circle"),
+    "SHORT_QID":  ("State -1 (50% QID)",     "#EF4444", "triangle-down"),
+    "OFF":        ("Exit to Cash",           "#EF4444", "circle"),
 }
 
 
@@ -646,42 +1030,56 @@ def _build_asset_chart(asset: dict, w_start: pd.Timestamp, use_log: bool = True)
             tooltip=[alt.Tooltip("Date:T", format="%Y-%m-%d"), "Signal:N", alt.Tooltip("Price:Q", format=",.2f")],
         )
     )
-    return (p_ln + s_ln + pts).properties(height=320).interactive()
+    return (p_ln + s_ln + pts).properties(height=330).interactive()
 
 
 # ==============================================================================
-# 4. MAIN STREAMLIT TAB RENDERER (NO PORTFOLIO LOGIC — PURE SIGNAL MONITOR)
+# 4. MAIN STREAMLIT TAB RENDERER (PURE SIGNAL MONITOR — ZERO PORTFOLIO BLOAT)
 # ==============================================================================
 def render_asset_signals_tab():
     pack = load_and_eval_all_assets()
     assets = pack["assets"]
     days, rf_d = pack["days"], pack["rf_d"]
 
-    st.header("Full-Stack Standalone Asset Signals (All 16 Engines)")
+    st.header("Full-Stack Standalone Asset Signals — Exact Prod v2.5 Rules (All 16 Engines)")
     st.caption(
         f"As of Close **{pack['as_of']}** (Next Session: **{pack['next_session']}**) • "
-        f"Individual asset ON/OFF monitor & factor checklists — standalone only, no portfolio weighting."
-        + ("" if pack["fred_ok"] else " • FRED timed out (Yahoo-native fallback active for QQQ v4.2 dial).")
+        "100% aligned with Prod v2.5 & C4-Roth entry/exit rules — standalone asset monitor only."
     )
 
     n_on = sum(1 for a in assets if a["live_sig"] >= 0.99)
     n_part = sum(1 for a in assets if 0.01 < a["live_sig"] < 0.99)
-    n_off = sum(1 for a in assets if a["live_sig"] <= 0.01)
+    n_sh = sum(1 for a in assets if a["live_sig"] < -0.01)
+    n_off = sum(1 for a in assets if abs(a["live_sig"]) <= 0.01)
 
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Full ON (100%)", f"{n_on} / {len(assets)}")
+    m1.metric("Full ON (1x / 2x)", f"{n_on} / {len(assets)}")
     m2.metric("Partial / Scaled", f"{n_part} / {len(assets)}")
-    m3.metric("OFF (Cash)", f"{n_off} / {len(assets)}")
-    m4.metric("Signal Date", pack["as_of"])
+    m3.metric("Short Active", f"{n_sh} / {len(assets)}")
+    m4.metric("OFF (Cash)", f"{n_off} / {len(assets)}")
 
     tab_live, tab_audit = st.tabs(["Live Status & Factor Checklists", "Audit: Performance & Charts"])
 
     # ==========================================================================
-    # TAB 1: CLEAN ON/OFF BOARD + INDIVIDUAL FACTOR CHECKLISTS
+    # TAB 1: CLEAN ON/OFF BOARD + EXACT FACTOR CHECKLISTS
     # ==========================================================================
     with tab_live:
+        sort_by = st.radio(
+            "Sort Board By",
+            ["Active First (ON → Partial → OFF)", "% vs SMA (Descending)", "Default Order (#1–16)"],
+            index=0,
+            horizontal=True,
+            key="as_sort",
+        )
+        if sort_by.startswith("Active"):
+            ordered = sorted(assets, key=lambda a: (a["sort_rank"], -(a["vs_sma_pct"] if pd.notna(a["vs_sma_pct"]) else -999.0)))
+        elif sort_by.startswith("%"):
+            ordered = sorted(assets, key=lambda a: -(a["vs_sma_pct"] if pd.notna(a["vs_sma_pct"]) else -999.0))
+        else:
+            ordered = list(assets)
+
         board_rows = []
-        for a in assets:
+        for a in ordered:
             px_fmt = f"${a['live_px']:,.0f}" if a["ticker"] == "BTC" else f"${a['live_px']:,.2f}"
             sma_fmt = (f"${a['live_sma']:,.0f}" if a["ticker"] == "BTC" else f"${a['live_sma']:,.2f}") if pd.notna(a["live_sma"]) else "—"
             board_rows.append({
@@ -689,22 +1087,25 @@ def render_asset_signals_tab():
                 "Asset": a["ticker"],
                 "Name": a["name"],
                 "Status": a["status_badge"],
-                "Signal %": f"{a['live_sig']*100:.0f}%",
+                "Signal %": f"{a['live_sig']*100:+.0f}%" if a["live_sig"] < 0 else f"{a['live_sig']*100:.0f}%",
                 "State": a["live_state"],
+                "Days": f"{a['days_in_state']}d",
                 "Last Price": px_fmt,
                 "Primary SMA": f"{sma_fmt} ({a['sma_label']})",
+                "% vs SMA": f"{a['vs_sma_pct']:+.1f}%" if pd.notna(a["vs_sma_pct"]) else "—",
+                "% to Flip": a["flip_str"],
                 "Rule Stack": a["rule_tag"],
             })
         st.dataframe(pd.DataFrame(board_rows), use_container_width=True, hide_index=True)
 
         st.divider()
         f1, f2 = st.columns([1.4, 1.6])
-        status_flt = f1.radio("Filter Checklists", ["All 16", "ON / Partial Only", "OFF Only"], horizontal=True, key="as_st_flt")
+        status_flt = f1.radio("Filter Checklists", ["All 16", "Active Only (ON/Partial/Short)", "OFF Only"], horizontal=True, key="as_st_flt")
         group_flt = f2.radio("Group", ["All Groups", "Equities & Credit", "Metals & Energy", "Hard Assets & FX"], horizontal=True, key="as_grp_flt")
 
         filtered = [
-            a for a in assets
-            if (status_flt == "All 16" or (status_flt == "ON / Partial Only" and a["live_sig"] > 0.01) or (status_flt == "OFF Only" and a["live_sig"] <= 0.01))
+            a for a in ordered
+            if (status_flt == "All 16" or (status_flt.startswith("Active") and abs(a["live_sig"]) > 0.01) or (status_flt == "OFF Only" and abs(a["live_sig"]) <= 0.01))
             and (group_flt == "All Groups" or a["group"] == group_flt)
         ]
 
@@ -712,10 +1113,12 @@ def render_asset_signals_tab():
         for idx, a in enumerate(filtered):
             with cols[idx % 2]:
                 with st.container(border=True):
-                    st.markdown(f"**{a['num']}. {a['ticker']} — {a['name']}** &nbsp;|&nbsp; {a['status_badge']} (`{a['live_sig']*100:.0f}%` • `{a['live_state']}`)")
+                    st.markdown(
+                        f"**{a['num']}. {a['ticker']} — {a['name']}** &nbsp;|&nbsp; {a['status_badge']} "
+                        f"(`{a['live_sig']*100:.0f}%` • `{a['live_state']}` • `{a['days_in_state']}d` • Flip: `{a['flip_str']}`)"
+                    )
                     st.caption(a["rule_tag"])
-                    lines = [f"- {_chk(ok)} {txt}" for ok, txt in a["factors"]]
-                    st.markdown("\n".join(lines))
+                    st.markdown("\n".join(f"- {_chk(ok)} {txt}" for ok, txt in a["factors"]))
 
     # ==========================================================================
     # TAB 2: STANDALONE AUDIT — PERFORMANCE SCORECARD & INTERACTIVE CHARTS
@@ -740,7 +1143,7 @@ def render_asset_signals_tab():
         else:
             w_start = pd.Timestamp("2000-03-10")
 
-        st.markdown(f"#### Standalone Performance Scorecard ({zoom} — 100% Asset When ON, T-Bills When OFF, 5 bps Slip)")
+        st.markdown(f"#### Standalone Performance Scorecard ({zoom} — Exact Strategy Signal When Active, T-Bills When OFF)")
         audit_rows = []
         for a in assets:
             eff_s = max(w_start, a["valid_from"])
@@ -762,7 +1165,7 @@ def render_asset_signals_tab():
                 "Sys MaxDD%": round(m_s["MaxDD%"], 1),
                 "B&H MaxDD%": round(m_b["MaxDD%"], 1),
                 "Calmar": round(m_s["Calmar"], 2),
-                "In-Mkt%": round(a["exp"].loc[eff_s:].mean() * 100.0, 1),
+                "Avg |Exp|%": round(a["exp"].loc[eff_s:].mean() * 100.0, 1),
                 "Flips/Yr": round(flips / yrs, 1),
             })
         st.dataframe(pd.DataFrame(audit_rows), use_container_width=True, hide_index=True)
@@ -790,5 +1193,5 @@ def render_asset_signals_tab():
 
 
 if __name__ == "__main__":
-    st.set_page_config(page_title="Full-Stack Asset Signal Monitor", page_icon="🧭", layout="wide")
+    st.set_page_config(page_title="Full-Stack Asset Signal Monitor (Prod v2.5)", page_icon="🧭", layout="wide")
     render_asset_signals_tab()
