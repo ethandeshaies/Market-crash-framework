@@ -14,5 +14,6 @@ pg = st.navigation([
     st.Page("pages/portfolio_engine_tab.py", title="50/20/30 Portfolio Engine", icon="💼"),
     st.Page("pages/historical_engine_backtest.py", title="Historical Engine Backtest", icon="🕓"),
     st.Page("pages/demotab.py", title="Crash Specific Portfolios", icon="📈"),
+    st.Page("pages/fullstack.py", title="Full Stack Audit", icon="✔"),
 ])
 pg.run()
