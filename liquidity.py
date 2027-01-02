@@ -1,0 +1,565 @@
+"""
+Dedicated Liquidity Sensor Tab (GLIQ v2.0) for Streamlit.
+
+Drop-in usage inside app.py / fullstack.py:
+    from liquidity_tab import render_liquidity_tab
+    with tab_liq:
+        render_liquidity_tab()
+
+Standalone usage:
+    streamlit run liquidity_tab.py
+"""
+
+import warnings
+import numpy as np
+import pandas as pd
+import yfinance as yf
+import plotly.graph_objects as go
+import streamlit as st
+
+warnings.filterwarnings("ignore")
+
+# ==============================================================================
+# 1. CAUSAL MATH PRIMITIVES
+# ==============================================================================
+def zscore_causal(s: pd.Series, win: int = 252, clip_val: float = 2.5, invert: bool = False) -> pd.Series:
+    s_num = pd.to_numeric(s, errors="coerce")
+    mu = s_num.rolling(win, min_periods=60).mean()
+    sd = s_num.rolling(win, min_periods=60).std(ddof=1).replace(0, np.nan)
+    z = ((s_num - mu) / sd).clip(-clip_val, clip_val)
+    return -z if invert else z
+
+
+def carry_to_risk(px: pd.Series) -> pd.Series:
+    ret63 = px.pct_change(63, fill_method=None)
+    vol63 = (px.pct_change(fill_method=None).rolling(63).std() * np.sqrt(252)).replace(0, np.nan)
+    return zscore_causal(ret63 / vol63, 252)
+
+
+def is_calendar_turn(idx: pd.DatetimeIndex) -> pd.Series:
+    """Flags +/- 2 business days around Quarter-Ends and US Corporate Tax Dates."""
+    flags = np.zeros(len(idx), dtype=bool)
+    for i, d in enumerate(idx):
+        m, day = d.month, d.day
+        q_end = (m in (3, 6, 9, 12) and day >= 28) or (m in (1, 4, 7, 10) and day <= 3)
+        tax = m in (4, 6, 9, 12) and 13 <= day <= 17
+        flags[i] = q_end or tax
+    return pd.Series(flags, index=idx)
+
+
+def fetch_fred_csv(code: str) -> pd.Series:
+    try:
+        df = pd.read_csv(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={code}", timeout=10)
+        s = pd.to_numeric(df.iloc[:, 1], errors="coerce")
+        s.index = pd.to_datetime(df.iloc[:, 0]).dt.tz_localize(None).dt.normalize()
+        return s.dropna().sort_index()
+    except Exception:
+        return pd.Series(dtype=float)
+
+
+# ==============================================================================
+# 2. CACHED DATA PIPELINE (STRICTLY CAUSAL PUBLICATION LAGS)
+# ==============================================================================
+@st.cache_data(ttl=3600, show_spinner="Loading market prices, OFR FSI, and FRED plumbing...")
+def load_liquidity_data() -> dict:
+    tkrs = [
+        "SPY", "QQQ", "HYG", "VWEHX", "IEF", "VFITX", "TLT",
+        "XLF", "GS", "MS", "IAI", "FXI",
+        "DX-Y.NYB", "UUP", "USDU",
+        "AUDJPY=X", "EURJPY=X", "AUDUSD=X", "CHF=X", "MXN=X", "FXA", "FXY",
+        "^VIX", "^VIX3M",
+    ]
+    raw = yf.download(tkrs, start="1999-03-15", auto_adjust=True, progress=False, threads=True)
+    c_all = raw["Close"].copy() if isinstance(raw.columns, pd.MultiIndex) else raw.copy()
+    v_all = raw["Volume"].copy() if isinstance(raw.columns, pd.MultiIndex) and "Volume" in raw else pd.DataFrame(index=c_all.index)
+
+    for df_ in (c_all, v_all):
+        df_.index = pd.to_datetime(df_.index).tz_localize(None).normalize()
+
+    days = c_all[["SPY", "QQQ"]].dropna().index
+    align = lambda col: c_all[col].reindex(days).ffill() if col in c_all.columns else pd.Series(np.nan, index=days)
+
+    def stitch_px(chain):
+        r = pd.Series(np.nan, index=days)
+        for t in chain:
+            if t in c_all.columns and not c_all[t].dropna().empty:
+                r = r.combine_first(c_all[t].reindex(days).pct_change(fill_method=None))
+        return (1.0 + r.fillna(0.0)).cumprod() * 100.0
+
+    # --- Pull External Macro Feeds ---
+    status = {"ofr_ok": False, "fred_nfci_ok": False, "fred_plumb_ok": False}
+
+    ofr_df = pd.DataFrame(index=days)
+    ofr_latest_raw, ofr_latest_dt = np.nan, None
+    try:
+        _ofr = pd.read_csv("https://www.financialresearch.gov/financial-stress-index/data/fsi.csv")
+        _ofr.columns = [c.strip() for c in _ofr.columns]
+        _ofr["Date"] = pd.to_datetime(_ofr["Date"]).dt.tz_localize(None).dt.normalize()
+        _ofr = _ofr.set_index("Date").sort_index()
+        for col in ["OFR FSI", "Funding", "Volatility", "United States"]:
+            if col in _ofr.columns:
+                # +2 business day real-world publication lag
+                ofr_df[col] = pd.to_numeric(_ofr[col], errors="coerce").reindex(days).ffill().shift(2)
+        if "OFR FSI" in _ofr.columns and not _ofr["OFR FSI"].dropna().empty:
+            ofr_latest_raw = float(_ofr["OFR FSI"].dropna().iloc[-1])
+            ofr_latest_dt = _ofr["OFR FSI"].dropna().index[-1]
+            status["ofr_ok"] = True
+    except Exception:
+        pass
+
+    fred_nfci_raw = fetch_fred_csv("NFCI")
+    fred_lev_raw = fetch_fred_csv("NFCILEVERAGE")
+    fred_oas_raw = fetch_fred_csv("BAMLH0A0HYM2")
+    fred_sofr = fetch_fred_csv("SOFR")
+    fred_iorb = fetch_fred_csv("IORB")
+    fred_walcl = fetch_fred_csv("WALCL")
+    fred_tga = fetch_fred_csv("WTREGEN")
+    fred_rrp = fetch_fred_csv("RRPONTSYD")
+
+    # Weekly NFCI lagged +5 trading days; daily HY OAS lagged +1d
+    fred_nfci = fred_nfci_raw.reindex(days).ffill().shift(5)
+    fred_lev = fred_lev_raw.reindex(days).ffill().shift(5)
+    fred_oas = fred_oas_raw.reindex(days).ffill().shift(1)
+    status["fred_nfci_ok"] = fred_nfci.notna().sum() > 250 and fred_lev.notna().sum() > 250
+
+    # --- Core Market Series ---
+    px_spy, px_qqq = align("SPY"), align("QQQ")
+    px_hyg = stitch_px(["HYG", "VWEHX"])
+    px_ief = stitch_px(["IEF", "VFITX"])
+    hyg_ief = px_hyg / px_ief.replace(0, np.nan)
+    hyg_s50 = px_hyg.rolling(50).mean()
+    hyg_lt50 = (px_hyg < hyg_s50).fillna(False)
+    qqq_gt50 = (px_qqq > px_qqq.rolling(50).mean()).fillna(False)
+    spy_rv20 = (px_spy.pct_change(fill_method=None).fillna(0.0).rolling(20).std() * np.sqrt(252)).fillna(0.15)
+    tlt_rv20 = (stitch_px(["TLT", "IEF", "VFITX"]).pct_change(fill_method=None).fillna(0.0).rolling(20).std() * np.sqrt(252)).fillna(0.12)
+
+    # --- CHANNEL 1: US CREDIT & BANK LEVERAGE (Pure L2 vs. Pure Market PIT_DOM vs. 50/50 Hybrid) ---
+    if status["ofr_ok"] and {"United States", "Funding", "Volatility"}.issubset(ofr_df.columns):
+        ofr_dom_raw = 0.40 * ofr_df["Funding"] + 0.35 * ofr_df["United States"] + 0.25 * ofr_df["Volatility"]
+        ofr_dom_z = zscore_causal(ofr_dom_raw, 252, invert=True)
+    else:
+        ofr_dom_z = pd.concat([zscore_causal(hyg_ief, 252), zscore_causal(tlt_rv20, 252, invert=True)], axis=1).mean(axis=1)
+
+    r_dlr = pd.concat(
+        [c_all[t].reindex(days).pct_change(fill_method=None) for t in ["GS", "MS", "IAI"] if t in c_all.columns],
+        axis=1,
+    ).mean(axis=1).fillna(0.0)
+    px_dlr = (1.0 + r_dlr).cumprod() * 100.0
+    px_xlf = stitch_px(["XLF", "SPY"])
+    pit_dlr_z = pd.concat([zscore_causal(px_dlr / px_spy, 252), zscore_causal(px_xlf / px_spy, 252)], axis=1).mean(axis=1)
+    pit_hyg_z = zscore_causal(hyg_ief, 252)
+
+    pit_dom = pd.concat([ofr_dom_z, pit_dlr_z, pit_hyg_z], axis=1).mean(axis=1).rolling(5, min_periods=1).median().fillna(0.0)
+
+    if status["fred_nfci_ok"]:
+        z_nfci = zscore_causal(fred_nfci, 252, invert=True)
+        z_lev = zscore_causal(fred_lev, 252, invert=True)
+        l2_pure = pd.concat([z_nfci, z_lev], axis=1).mean(axis=1).rolling(5, min_periods=1).median().fillna(0.0)
+    else:
+        z_nfci, z_lev = pd.Series(np.nan, index=days), pd.Series(np.nan, index=days)
+        l2_pure = pit_dom.copy()
+
+    l2_hybrid = (0.50 * l2_pure + 0.50 * pit_dom).fillna(0.0)
+
+    # --- CHANNEL 2: GLOBAL DOLLAR & FX CARRY (L5 — 100% Unrevised Daily Quotes) ---
+    px_dxy = align("DX-Y.NYB") if "DX-Y.NYB" in c_all.columns else stitch_px(["UUP", "USDU"])
+    px_audjpy = align("AUDJPY=X").combine_first(align("FXA") / align("FXY").replace(0, np.nan))
+    px_eurjpy = align("EURJPY=X")
+    px_audchf = align("AUDUSD=X") * align("CHF=X")
+    px_mxn_inv = 1.0 / align("MXN=X").replace(0, np.nan)
+    px_fxi = align("FXI")
+
+    l5_parts = {
+        "US Dollar (DXY, Inverted)": zscore_causal(px_dxy, 252, invert=True),
+        "AUD/JPY Carry-to-Risk": carry_to_risk(px_audjpy),
+        "EUR/JPY Carry-to-Risk": carry_to_risk(px_eurjpy),
+        "AUD/CHF Carry-to-Risk": carry_to_risk(px_audchf),
+        "MXN/USD EM Carry": carry_to_risk(px_mxn_inv),
+        "China Equities (FXI)": zscore_causal(px_fxi, 252),
+    }
+    l5_global = pd.DataFrame(l5_parts).mean(axis=1).rolling(5, min_periods=1).median().fillna(0.0)
+
+    # --- CHANNEL 3: MARGIN-CALL SPIRAL (L3 — Amihud Illiquidity x Vol-Amplified Credit) ---
+    def amihud_log(tkr: str) -> pd.Series:
+        if tkr not in c_all.columns or tkr not in v_all.columns:
+            return pd.Series(np.nan, index=days)
+        c = c_all[tkr].reindex(days)
+        v = v_all[tkr].reindex(days).replace(0, np.nan)
+        illiq = (c.pct_change(fill_method=None).abs() / (c * v)).replace([np.inf, -np.inf], np.nan)
+        return np.log1p((illiq.rolling(20, min_periods=10).mean() * 1e11).clip(lower=0.0))
+
+    amihud_z = pd.concat(
+        [zscore_causal(amihud_log("SPY"), 252, invert=False), zscore_causal(amihud_log("HYG"), 252, invert=False)],
+        axis=1,
+    ).mean(axis=1).fillna(0.0)
+    cred_stress_z = (
+        zscore_causal(fred_oas, 252, invert=False)
+        if fred_oas.notna().sum() > 250
+        else zscore_causal(hyg_ief, 252, invert=True)
+    )
+    rv_mult = (1.0 + (spy_rv20 / spy_rv20.rolling(252, min_periods=60).mean().replace(0, np.nan) - 1.0).clip(0.0, 2.0)).fillna(1.0)
+    spiral_raw = 0.5 * amihud_z + 0.5 * (cred_stress_z * rv_mult) + 0.35 * (amihud_z.clip(lower=0.0) * cred_stress_z.clip(lower=0.0))
+    l3_spiral = (-spiral_raw).clip(-2.5, 2.5).rolling(5, min_periods=1).median().fillna(0.0)
+
+    # --- Modern Live Plumbing Snapshot (Non-Optimized Readout) ---
+    plumb = {
+        "sofr_iorb_5d": np.nan, "sofr_dt": None,
+        "net_liq_t": np.nan, "net_liq_13w": np.nan,
+        "ofr_fsi": ofr_latest_raw, "ofr_dt": ofr_latest_dt,
+        "nfci_raw": float(fred_nfci_raw.iloc[-1]) if len(fred_nfci_raw) else np.nan,
+        "lev_raw": float(fred_lev_raw.iloc[-1]) if len(fred_lev_raw) else np.nan,
+        "hy_oas": float(fred_oas_raw.iloc[-1]) if len(fred_oas_raw) else np.nan,
+        "hyg_dist_50d": float((px_hyg.iloc[-1] / hyg_s50.iloc[-1] - 1.0) * 100.0),
+    }
+    sofr_sp = ((fred_sofr - fred_iorb).dropna() * 100.0).rolling(5).median().dropna()
+    if len(sofr_sp) > 0:
+        plumb["sofr_iorb_5d"] = float(sofr_sp.iloc[-1])
+        plumb["sofr_dt"] = sofr_sp.index[-1]
+        status["fred_plumb_ok"] = True
+    if len(fred_walcl) > 20 and len(fred_tga) > 20 and len(fred_rrp) > 20:
+        nl = (
+            fred_walcl.resample("W-WED").last()
+            - fred_tga.resample("W-WED").last()
+            - fred_rrp.resample("W-WED").last() * 1000.0
+        ).dropna() / 1e6
+        if len(nl) > 14:
+            plumb["net_liq_t"] = float(nl.iloc[-1])
+            plumb["net_liq_13w"] = float((nl.iloc[-1] / nl.iloc[-14] - 1.0) * 100.0)
+
+    df = pd.DataFrame({
+        "SPY": px_spy,
+        "QQQ": px_qqq,
+        "L2_PURE": l2_pure,
+        "PIT_DOM": pit_dom,
+        "L2_HYB": l2_hybrid,
+        "L5_GLOB": l5_global,
+        "L3_SPIRAL": l3_spiral,
+        "HYG_LT50": hyg_lt50,
+        "QQQ_GT50": qqq_gt50,
+        "CAL_TURN": is_calendar_turn(days),
+    }, index=days)
+
+    components = {
+        "US Credit & Leverage": {
+            "Chicago Fed NFCI (Inverted, +5d lag)": z_nfci,
+            "Chicago Fed Leverage (Inverted, +5d lag)": z_lev,
+            "OFR FSI Domestic (Inverted, +2d lag)": ofr_dom_z,
+            "Broker-Dealer RS (GS/MS/IAI/XLF vs SPY)": pit_dlr_z,
+            "High-Yield Credit (HYG / IEF)": pit_hyg_z,
+        },
+        "Global Dollar & FX Carry": l5_parts,
+        "Margin-Call Spiral": {
+            "Market Illiquidity (SPY & HYG Amihud, Inv)": -amihud_z,
+            "Credit Spread Stress (HY OAS, Inv)": -cred_stress_z,
+            "Volatility Amplifier (SPY RV20 Multiplier)": rv_mult,
+        },
+    }
+
+    return {"df": df, "plumb": plumb, "status": status, "components": components}
+
+
+# ==============================================================================
+# 3. PLAIN-ENGLISH REGIME & ACTION EVALUATOR
+# ==============================================================================
+def quadrant_label(level: float, vel: float) -> tuple[str, str]:
+    if level >= 0.0 and vel >= 0.0:
+        return "Expansion", "Liquidity is loose and improving."
+    if level >= 0.0 and vel < 0.0:
+        return "Late-Cycle Stall", "Still loose, but momentum is fading."
+    if level < 0.0 and vel >= 0.35:
+        return "Rescue / Reflation Turn", "Still tight, but rebounding fast (unlocks BTC/QQQ)."
+    return "Squeeze / Contraction", "Tight and deteriorating — defensive caps apply."
+
+
+def build_action_table(last: pd.Series, dom_col: str, dom_vel: float, l5_vel: float) -> pd.DataFrame:
+    dom = float(last[dom_col])
+    l5 = float(last["L5_GLOB"])
+    l3 = float(last["L3_SPIRAL"])
+    hyg_bad = bool(last["HYG_LT50"])
+    qqq_ext = bool(last["QQQ_GT50"])
+    cal_turn = bool(last["CAL_TURN"])
+
+    rows = []
+
+    # 1. SPY CleanStack
+    if cal_turn and dom <= -0.50:
+        spy_act, spy_why = "🟢 NORMAL (Turn Filter)", "Calendar-turn window active — ignoring transient tightness."
+    elif hyg_bad and dom < -1.00:
+        spy_act, spy_why = "🟠 CUT MAX TO 0.5x", f"Deep US squeeze ({dom:+.2f}σ < -1.0) confirmed by HYG < 50D."
+    elif dom <= -0.50:
+        spy_act, spy_why = "🟡 CAP MAX TO 1.0x", f"US Credit tight ({dom:+.2f}σ ≤ -0.5). No 2x SSO leverage."
+    else:
+        spy_act, spy_why = "🟢 FULL STACK (Up to 2x)", f"US Credit clear ({dom:+.2f}σ > -0.5)."
+    rows.append(("SPY CleanStack", "US Credit & Leverage", f"{dom:+.2f}σ (Δ{dom_vel:+.2f})", spy_act, spy_why))
+
+    # 2. QQQ CleanStack
+    if cal_turn and l5 <= -0.50:
+        q_act, q_why = "🟢 NORMAL (Turn Filter)", "Calendar-turn window active — ignoring transient FX noise."
+    elif hyg_bad and l5 <= -1.00 and l5_vel < 0.35:
+        q_act, q_why = "🟠 CUT MAX TO 0.5x", f"Deep Dollar squeeze ({l5:+.2f}σ ≤ -1.0) + HYG < 50D."
+    elif hyg_bad and l5 <= -1.00 and l5_vel >= 0.35:
+        q_act, q_why = "🔵 CAP 1.0x (Rescue)", f"Deep squeeze rebounding fast (Δ{l5_vel:+.2f} ≥ +0.35) — avoid 0.5x cut."
+    elif (qqq_ext or hyg_bad) and l5 <= -0.50:
+        q_act, q_why = "🟡 CAP MAX TO 1.0x", f"Dollar tight ({l5:+.2f}σ ≤ -0.5) while QQQ extended or HYG weak."
+    else:
+        q_act, q_why = "🟢 FULL STACK (Up to 2x)", f"Offshore Dollar clear ({l5:+.2f}σ > -0.5)."
+    rows.append(("QQQ CleanStack", "Global Dollar & FX Carry", f"{l5:+.2f}σ (Δ{l5_vel:+.2f})", q_act, q_why))
+
+    # 3. BTC Multi-Speed Donchian
+    if cal_turn and dom <= -0.50:
+        btc_act, btc_why = "🟢 NORMAL (Turn Filter)", "Calendar-turn window active — holding normal trend signal."
+    elif dom <= -0.50 and dom_vel >= 0.35:
+        btc_act, btc_why = "🔵 NORMAL (Rescue Override)", f"US Credit tight ({dom:+.2f}σ) but rebounding fast (Δ{dom_vel:+.2f} ≥ +0.35)."
+    elif dom <= -0.50:
+        btc_act, btc_why = "🔴 EXIT TO CASH (0x)", f"US Credit tight ({dom:+.2f}σ ≤ -0.5) & not rebounding — BTC danger zone."
+    else:
+        btc_act, btc_why = "🟢 NORMAL (Run Donchian)", f"US Credit clear ({dom:+.2f}σ > -0.5)."
+    rows.append(("BTC Multi-Speed", "US Credit & Leverage", f"{dom:+.2f}σ (Δ{dom_vel:+.2f})", btc_act, btc_why))
+
+    # 4. SLV Donchian
+    if l3 <= -0.75:
+        slv_act, slv_why = "🔴 EXIT TO CASH (0x)", f"Active margin-call spiral ({l3:+.2f}σ ≤ -0.75) — metals liquidate."
+    else:
+        slv_act, slv_why = "🟢 NORMAL (Run Donchian)", f"No margin-call spiral ({l3:+.2f}σ > -0.75)."
+    rows.append(("SLV (Silver Donch)", "Margin-Call Spiral", f"{l3:+.2f}σ", slv_act, slv_why))
+
+    # 5. COPX Donchian
+    if l3 <= -0.50:
+        cop_act, cop_why = "🔴 EXIT TO CASH (0x)", f"Margin-call spiral active ({l3:+.2f}σ ≤ -0.50) — step aside."
+    else:
+        cop_act, cop_why = "🟢 NORMAL (Run Donchian)", f"No margin-call spiral ({l3:+.2f}σ > -0.50)."
+    rows.append(("COPX (Copper Donch)", "Margin-Call Spiral", f"{l3:+.2f}σ", cop_act, cop_why))
+
+    # 6. Ungated Sleeves
+    rows.append(("TNKR / LIT / XAR", "None (Ungated)", "—", "🟢 OWN RULES ONLY", "Physical/RS gates outperform liquidity filters here."))
+
+    return pd.DataFrame(rows, columns=["Portfolio Sleeve", "Assigned Gauge", "Current Reading", "Today's Action", "Plain-English Reason"])
+
+
+# ==============================================================================
+# 4. MAIN STREAMLIT TAB RENDERER
+# ==============================================================================
+def render_liquidity_tab():
+    data = load_liquidity_data()
+    df = data["df"]
+    plumb = data["plumb"]
+    status = data["status"]
+
+    # --- Header & Single Clean Mode Selector ---
+    c_head, c_mode = st.columns([3, 1.4])
+    with c_head:
+        st.subheader("Global Liquidity Radar (GLIQ v2.0)")
+        st.caption(
+            "Three separate weather gauges — **higher than 0 = loose liquidity, below -0.5 = tight, below -1.0 = squeeze**. "
+            f"Latest market close: **{df.index[-1].strftime('%Y-%m-%d')}**."
+        )
+    with c_mode:
+        dom_mode = st.radio(
+            "US Credit Engine Mode",
+            ["Pure NFCI+Lev (Max Sharpe)", "50/50 Hybrid (Daily Market Backup)"],
+            index=0,
+            horizontal=False,
+            help="Pure NFCI+Lev delivered 0.79 Sharpe on SPY & 1.56 on BTC. 50/50 Hybrid blends in unrevised daily market stress (OFR FSI + Dealers + HYG/IEF).",
+        )
+
+    dom_col = "L2_PURE" if dom_mode.startswith("Pure") else "L2_HYB"
+    dom_vel_s = (df[dom_col] - df[dom_col].shift(21)).fillna(0.0)
+    l5_vel_s = (df["L5_GLOB"] - df["L5_GLOB"].shift(21)).fillna(0.0)
+
+    last = df.iloc[-1]
+    dom_now, dom_vel = float(last[dom_col]), float(dom_vel_s.iloc[-1])
+    l5_now, l5_vel = float(last["L5_GLOB"]), float(l5_vel_s.iloc[-1])
+    l3_now = float(last["L3_SPIRAL"])
+    hyg_bad = bool(last["HYG_LT50"])
+    cal_turn = bool(last["CAL_TURN"])
+
+    # --- Live Status Alerts (Zero Fluff) ---
+    if not status["fred_nfci_ok"]:
+        st.warning("FRED NFCI feed unavailable right now — automatically using pure daily market-price fallback (PIT_DOM).")
+    if cal_turn:
+        st.info(
+            "**Calendar-Turn Window Active (±2d of Quarter-End / Tax Date):** "
+            "Repo spreads and short-term funding routinely spike for 1–3 days due to bank window-dressing. "
+            "Automatic equity/BTC liquidity cuts are paused until the turn clears."
+        )
+
+    # --- SECTION 1: TODAY'S ACTION MATRIX (THE MAIN EVENT) ---
+    st.markdown("#### 1. What To Do Today (Action Matrix)")
+    action_df = build_action_table(last, dom_col, dom_vel, l5_vel)
+    st.dataframe(action_df, use_container_width=True, hide_index=True)
+
+    # --- SECTION 2: THE 3 WEATHER GAUGES ---
+    st.markdown("#### 2. The Three Liquidity Gauges")
+    g1, g2, g3, g4 = st.columns(4)
+
+    dom_q, dom_desc = quadrant_label(dom_now, dom_vel)
+    l5_q, l5_desc = quadrant_label(l5_now, l5_vel)
+
+    with g1:
+        st.metric(
+            "US Credit & Leverage (SPY / BTC)",
+            f"{dom_now:+.2f} σ",
+            f"21d Change: {dom_vel:+.2f} σ",
+            help="Above -0.5σ = clear. Below -0.5σ = cap SPY to 1x & exit BTC (unless 21d change ≥ +0.35σ).",
+        )
+        st.caption(f"**{dom_q}** — {dom_desc}")
+
+    with g2:
+        st.metric(
+            "Global Dollar & FX Carry (QQQ)",
+            f"{l5_now:+.2f} σ",
+            f"21d Change: {l5_vel:+.2f} σ",
+            help="Above -0.5σ = clear. Below -0.5σ = cap QQQ to 1x when extended or HYG < 50D.",
+        )
+        st.caption(f"**{l5_q}** — {l5_desc}")
+
+    with g3:
+        spiral_state = "SPIRAL ACTIVE" if l3_now <= -0.50 else "CALM"
+        st.metric(
+            "Margin-Call Spiral (SLV / COPX)",
+            f"{l3_now:+.2f} σ",
+            spiral_state,
+            delta_color="inverse" if l3_now <= -0.50 else "normal",
+            help="Measures forced dealer liquidation (illiquidity × vol-amplified credit spreads). Cuts COPX ≤ -0.50σ, SLV ≤ -0.75σ.",
+        )
+        st.caption("Triggers exits on silver & copper Donchian trades.")
+
+    with g4:
+        veto_txt = "TRIPPED (Bear Armor ON)" if hyg_bad else "CLEAR (Bull Trend OK)"
+        st.metric(
+            "Credit Veto (HYG vs. 50D SMA)",
+            f"{plumb['hyg_dist_50d']:+.2f}%",
+            veto_txt,
+            delta_color="inverse" if hyg_bad else "normal",
+            help="Required before deep 0.5x equity cuts or credit-confirmed bear shorts can fire.",
+        )
+        spread_diag = l5_now - dom_now
+        tilt_hint = "Favors QQQ" if spread_diag > 0.35 else ("Favors SPY" if spread_diag < -0.35 else "Balanced 50/50")
+        st.caption(f"Dollar–US Spread (`L5−DOM`): `{spread_diag:+.2f}σ` ({tilt_hint})")
+
+    # --- SECTION 3: LIVE MONEY-MARKET PLUMBING (CONTEXT ONLY — NOT BACKTEST-FIT) ---
+    st.markdown("#### 3. Live Money-Market Plumbing (Background Context)")
+    p1, p2, p3, p4 = st.columns(4)
+    p1.metric(
+        "SOFR − IORB (5d Median)",
+        f"{plumb['sofr_iorb_5d']:+.1f} bps" if np.isfinite(plumb["sofr_iorb_5d"]) else "N/A",
+        "Watch > +5 bps" if np.isfinite(plumb["sofr_iorb_5d"]) else None,
+        delta_color="off",
+        help="Overnight funding tightness vs. Fed floor. Persistent readings > +5 bps outside quarter-ends signal scarce bank reserves.",
+    )
+    p2.metric(
+        "Fed Net Liquidity",
+        f"${plumb['net_liq_t']:.2f}T" if np.isfinite(plumb["net_liq_t"]) else "N/A",
+        f"13w RoC: {plumb['net_liq_13w']:+.2f}%" if np.isfinite(plumb["net_liq_13w"]) else None,
+        help="Fed Balance Sheet minus Treasury General Account (TGA) minus ON RRP.",
+    )
+    p3.metric(
+        "OFR Financial Stress Index",
+        f"{plumb['ofr_fsi']:+.2f}" if np.isfinite(plumb["ofr_fsi"]) else "N/A",
+        "Normal (< 0) | Stress (> 0)" if np.isfinite(plumb["ofr_fsi"]) else None,
+        delta_color="off",
+        help="33-variable US Treasury OFR stress gauge. Above 0 = turbulence; below -4.0 = extreme pre-shock complacency.",
+    )
+    p4.metric(
+        "US High-Yield OAS",
+        f"{plumb['hy_oas']:.2f}%" if np.isfinite(plumb["hy_oas"]) else "N/A",
+        f"NFCI: {plumb['nfci_raw']:+.2f} | Lev: {plumb['lev_raw']:+.2f}" if np.isfinite(plumb["nfci_raw"]) else None,
+        delta_color="off",
+    )
+
+    # --- SECTION 4: INTERACTIVE CHARTS ---
+    st.markdown("#### 4. Liquidity Trends & Regime Map")
+    lookback = st.segmented_control("Chart Window", ["1Y", "3Y", "5Y", "Full (2000+)"], default="3Y")
+    win_map = {"1Y": 252, "3Y": 756, "5Y": 1260, "Full (2000+)": len(df.loc["2000-01-01":])}
+    sub = df.iloc[-win_map[lookback]:]
+
+    ch1, ch2 = st.columns([1.65, 1.0])
+
+    with ch1:
+        fig_ts = go.Figure()
+        # Shade Danger Zones
+        fig_ts.add_hrect(y0=-1.0, y1=-0.5, fillcolor="rgba(245, 158, 11, 0.10)", line_width=0, annotation_text="Cap 1x / Exit BTC (-0.5σ)", annotation_position="bottom left")
+        fig_ts.add_hrect(y0=-2.6, y1=-1.0, fillcolor="rgba(239, 68, 68, 0.12)", line_width=0, annotation_text="Deep Squeeze (-1.0σ)", annotation_position="bottom left")
+        fig_ts.add_hline(y=0.0, line_color="rgba(148,163,184,0.4)", line_width=1)
+
+        fig_ts.add_trace(go.Scatter(x=sub.index, y=sub[dom_col], name="US Credit & Leverage (SPY/BTC)", line=dict(color="#22C55E", width=2.2)))
+        fig_ts.add_trace(go.Scatter(x=sub.index, y=sub["L5_GLOB"], name="Global Dollar & FX Carry (QQQ)", line=dict(color="#38BDF8", width=1.9)))
+        fig_ts.add_trace(go.Scatter(x=sub.index, y=sub["L3_SPIRAL"], name="Margin-Call Spiral (SLV/COPX)", line=dict(color="#F59E0B", width=1.4, dash="dot")))
+
+        fig_ts.update_layout(
+            title="The 3 Liquidity Channels Over Time (Z-Score σ)",
+            yaxis_title="Liquidity Z-Score (Higher = Looser)",
+            yaxis=dict(range=[-2.6, 2.6]),
+            height=420,
+            margin=dict(l=10, r=10, t=40, b=10),
+            legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0),
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="rgba(0,0,0,0)",
+            hovermode="x unified",
+        )
+        st.plotly_chart(fig_ts, use_container_width=True)
+
+    with ch2:
+        rec = df.iloc[-252:]
+        r_dom, r_dv = rec[dom_col], dom_vel_s.iloc[-252:]
+        r_l5, r_lv = rec["L5_GLOB"], l5_vel_s.iloc[-252:]
+
+        fig_pp = go.Figure()
+        fig_pp.add_hline(y=0.0, line_color="rgba(148,163,184,0.4)", line_width=1)
+        fig_pp.add_vline(x=0.0, line_color="rgba(148,163,184,0.4)", line_width=1)
+        fig_pp.add_hline(y=0.35, line_color="rgba(56,189,248,0.4)", line_dash="dash", line_width=1)
+
+        fig_pp.add_trace(go.Scatter(x=r_dom, y=r_dv, mode="lines", name="US Credit (1Y Path)", line=dict(color="rgba(34,197,94,0.55)", width=1.6)))
+        fig_pp.add_trace(go.Scatter(x=r_l5, y=r_lv, mode="lines", name="Global Dollar (1Y Path)", line=dict(color="rgba(56,189,248,0.55)", width=1.6)))
+        fig_pp.add_trace(go.Scatter(x=[dom_now], y=[dom_vel], mode="markers+text", name="US Credit Now", text=["US"], textposition="top center", marker=dict(color="#22C55E", size=12, line=dict(color="white", width=1.5))))
+        fig_pp.add_trace(go.Scatter(x=[l5_now], y=[l5_vel], mode="markers+text", name="Global Dollar Now", text=["FX"], textposition="top center", marker=dict(color="#38BDF8", size=12, line=dict(color="white", width=1.5))))
+
+        for xq, yq, txt, col in [
+            (1.3, 1.15, "EXPANSION", "#22C55E"),
+            (1.3, -1.15, "STALL", "#F59E0B"),
+            (-1.3, -1.15, "SQUEEZE", "#EF4444"),
+            (-1.3, 1.15, "RESCUE TURN", "#38BDF8"),
+        ]:
+            fig_pp.add_annotation(x=xq, y=yq, text=f"<b>{txt}</b>", showarrow=False, font=dict(size=10, color=col))
+
+        fig_pp.update_layout(
+            title="1-Year Phase Plane (Level vs. 21d Speed)",
+            xaxis_title="Current Level (Z-Score σ)",
+            yaxis_title="21-Day Speed (ΔZ)",
+            xaxis=dict(range=[-2.3, 2.3]),
+            yaxis=dict(range=[-1.5, 1.5]),
+            height=420,
+            margin=dict(l=10, r=10, t=40, b=10),
+            showlegend=False,
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="rgba(0,0,0,0)",
+        )
+        st.plotly_chart(fig_pp, use_container_width=True)
+
+    # --- SECTION 5: TRANSPARENCY EXPANDER (ZERO BLACK BOXES) ---
+    with st.expander("Under the Hood — Exact Sub-Indicators & Rules (Click to Inspect)"):
+        comp_rows = []
+        for group_name, series_dict in data["components"].items():
+            for label, s in series_dict.items():
+                val = float(s.dropna().iloc[-1]) if not s.dropna().empty else np.nan
+                comp_rows.append({
+                    "Gauge": group_name,
+                    "Sub-Indicator": label,
+                    "Latest Reading": f"{val:+.2f}" if np.isfinite(val) else "N/A",
+                    "Status": "Loose / Calm" if (np.isfinite(val) and val >= 0) else ("Tight / Stressed" if np.isfinite(val) else "Offline"),
+                })
+        st.dataframe(pd.DataFrame(comp_rows), use_container_width=True, hide_index=True)
+
+        st.markdown(
+            """
+            **Exact Trigger Cheat Sheet:**
+            * **Z-Score Meaning:** Every series is scored against its own trailing 1-year average (`252d`), capped at `±2.5σ`, and smoothed with a 5-day median. `0` = normal, `< -0.5` = tight, `< -1.0` = squeeze.
+            * **Publication Lags Enforced:** Weekly Chicago Fed `NFCI`/`Leverage` is shifted `+5` trading days; OFR FSI is shifted `+2` trading days; daily HY OAS is shifted `+1` day.
+            * **Velocity Rescue (`Δ21d ≥ +0.35σ`):** Prevents staying stuck in cash on **`BTC`** or `0.5x` on **`QQQ`** once liquidity has already bottomed and turned sharply upward.
+            """
+        )
+
+
+if __name__ == "__main__":
+    st.set_page_config(page_title="Global Liquidity Radar (GLIQ v2.0)", layout="wide")
+    render_liquidity_tab()
